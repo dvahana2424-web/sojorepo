@@ -36,12 +36,12 @@ try {
  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch { }
 
-$TargetVersion = "1784778118"
+$TargetVersion = "1794536281"
 $BetaBranch = "Stable Client"
 $UnlockModeLabel = "Unlock Mode 3 (Stable)"
 $Workers = 16
 $ServerPort = 1666
-$PinnedCommitSha = "40c23f2bf70dd4412a07a84d6797b56895ee437f"
+$PinnedCommitSha = "522897b9754f9d167d5050a242e51472b764445f"
 
 # Option [5]: Headcrab-style sync — local package mirror + steam.cfg (see headcrab createsteamcfg)
 $HeadcrabPinVersion = "1792618285"
@@ -1424,7 +1424,7 @@ function Show-MainMenu {
  Write-Host " ================================================================" -ForegroundColor DarkCyan
  Write-Host ""
  Write-Host " [1] Downgrade Steam" -ForegroundColor Yellow
- Write-Host " Run the one-click Steam downgrade installer." -ForegroundColor Gray
+ Write-Host " Install Steam build $TargetVersion (stable client)." -ForegroundColor Gray
  Write-Host ""
  Write-Host " [2] Enable / Disable Steam game updates" -ForegroundColor Yellow
  Write-Host " Toggle setManifestid pin by AppID." -ForegroundColor Gray
