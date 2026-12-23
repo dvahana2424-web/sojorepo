@@ -131,6 +131,12 @@ steam_bin() {
 
 launch_steam() {
 	local bin
+	# SteamOS /usr/bin/steam is steam-jupiter, which re-exports LD_AUDIT.
+	# On a pin mismatch, start the inner client directly so hammersteam.so stays unloaded.
+	if [ "${VALVEOFF_SKIP_HAMMER:-0}" = "1" ] && [ -x /usr/lib/steam/steam ]; then
+		unset LD_AUDIT || true
+		exec /usr/lib/steam/steam -steamdeck -pipewire "$@"
+	fi
 	bin="$(steam_bin)"
 	# shellcheck disable=SC2086
 	exec $bin "$@"
@@ -421,12 +427,11 @@ install_valveoff() {
 
 payload_needs_update() {
 	local installed=""
-	[ -f "$STAMP" ] && installed="$(cat "$STAMP")"
-	[ "$installed" != "$VALVEOFF_UPDATE_REV" ] && return 0
 	[ -f "$HOME/.local/share/Hammer/hammersteam.so" ] || return 0
 	[ -f "$HOME/.local/share/Hammer/library-inject.so" ] || return 0
 	[ -f "$HOME/.config/hammersteam/config.yaml" ] || return 0
-	return 1
+	[ -f "$STAMP" ] && installed="$(cat "$STAMP")"
+	[ -n "$installed" ] && [ "$installed" != "$VALVEOFF_UPDATE_REV" ]
 }
 
 refresh_self() {
@@ -725,7 +730,8 @@ user_desktop.write_text("\n".join(out) + "\n")
 print("hooked", user_desktop)
 PY
 
-	# SteamOS steam-jupiter re-exports LD_AUDIT. Honor the skip flag when present.
+	# SteamOS root is read-only, and steam-jupiter re-exports LD_AUDIT.
+	# The start guard launches the inner Steam client on a pin mismatch, so this patch is optional.
 	if [ -f /usr/bin/steam-jupiter ] && grep -q 'hammer-ld-audit' /usr/bin/steam-jupiter; then
 		if grep -q 'VALVEOFF_SKIP_HAMMER' /usr/bin/steam-jupiter; then
 			info "steam-jupiter already honors VALVEOFF_SKIP_HAMMER"
