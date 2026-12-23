@@ -11,6 +11,11 @@ VALVEOFF_UPDATE_REV="2026.12.23.4"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
+VALVEOFF_STEAMCLIENT_MD5="92f3a763188990be3ff793609c5cbdfc"
+VALVEOFF_STEAM_BIN_MD5="2f57457c757fdd8ddbc9ff80a94a7610"
+VALVEOFF_HAMMER_MD5="d728731c52d784fa8cf78f168340fd4d"
+VALVEOFF_INJECT_MD5="cae5920ce4b55a334646da078baa6fa4"
+VALVEOFF_CONFIG_MD5="fcb3d04387679f59bcdf10074f995300"
 VALVEOFF_BOOTSTRAP_URL="https://raw.githubusercontent.com/dvahana2424-web/hammerdeckydowngrade/steamrt64-1797451042/bootstrap"
 VALVEOFF_PUBLIC_URL="https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/valveOFFupdate.sh"
 
@@ -32,6 +37,65 @@ die() { printf '[valveoff] ERROR: %s\n' "$*" >&2; exit 1; }
 
 have_display() {
 	[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
+}
+
+PROGRESS_PID=""
+PROGRESS_FIFO=""
+progress_start() {
+	local title="$1"
+	info "$title"
+	PROGRESS_FIFO="$CACHE_DIR/progress.fifo"
+	rm -f "$PROGRESS_FIFO"
+	if have_display && command -v zenity >/dev/null 2>&1; then
+		mkfifo "$PROGRESS_FIFO"
+		zenity --progress --title="ValveOFF Updater" --text="$title" --percentage=0 --auto-close --width=480 < "$PROGRESS_FIFO" >/dev/null 2>&1 &
+		PROGRESS_PID=$!
+		exec 3>"$PROGRESS_FIFO"
+	fi
+}
+
+progress() {
+	local pct="$1"
+	local text="$2"
+	info "[${pct}%] $text"
+	if [ -n "$PROGRESS_PID" ]; then
+		printf '%s\n' "$pct" >&3 2>/dev/null || true
+		printf '# %s\n' "$text" >&3 2>/dev/null || true
+	fi
+}
+
+progress_end() {
+	if [ -n "$PROGRESS_PID" ]; then
+		printf '100\n' >&3 2>/dev/null || true
+		exec 3>&- || true
+		wait "$PROGRESS_PID" >/dev/null 2>&1 || true
+		PROGRESS_PID=""
+	fi
+	rm -f "$PROGRESS_FIFO"
+	PROGRESS_FIFO=""
+}
+
+file_md5() {
+	local path="$1"
+	[ -f "$path" ] || return 1
+	md5sum "$path" | awk '{print $1}'
+}
+
+client_files_ok() {
+	local root steamclient steam_bin
+	root="$(steam_root)"
+	steamclient="$root/steamrt64/steamclient.so"
+	steam_bin="$root/steamrt64/steam"
+	[ "$(file_md5 "$steamclient" || true)" = "$VALVEOFF_STEAMCLIENT_MD5" ] || return 1
+	[ "$(file_md5 "$steam_bin" || true)" = "$VALVEOFF_STEAM_BIN_MD5" ] || return 1
+	return 0
+}
+
+payload_files_ok() {
+	[ "$(file_md5 "$HOME/.local/share/Hammer/hammersteam.so" || true)" = "$VALVEOFF_HAMMER_MD5" ] || return 1
+	[ "$(file_md5 "$HOME/.local/share/Hammer/library-inject.so" || true)" = "$VALVEOFF_INJECT_MD5" ] || return 1
+	[ "$(file_md5 "$HOME/.config/hammersteam/config.yaml" || true)" = "$VALVEOFF_CONFIG_MD5" ] || return 1
+	return 0
 }
 
 notify() {
@@ -159,10 +223,20 @@ steam_running() {
 }
 
 stop_steam() {
+	local waited=0
 	if steam_running; then
 		info "Closing Steam"
 		steam -shutdown >/dev/null 2>&1 || true
-		sleep 3
+		while steam_running && [ "$waited" -lt 15 ]; do
+			sleep 1
+			waited=$((waited + 1))
+		done
+	fi
+	if steam_running; then
+		info "Steam did not exit. Stopping leftover Steam processes."
+		pkill -x steam >/dev/null 2>&1 || true
+		pkill -x steamwebhelper >/dev/null 2>&1 || true
+		sleep 2
 	fi
 	if steam_running; then
 		die "Steam is still running. Exit Steam and try again."
@@ -223,6 +297,7 @@ write_pin_py() {
 """Pin the Steam client to the version declared by valveOFFupdate.sh."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -232,12 +307,13 @@ import sys
 import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 TARGET = os.environ["VALVEOFF_STEAM_VERSION"]
 TRACKING_SHA = os.environ["VALVEOFF_STEAMTRACKING_SHA"]
+STEAMCLIENT_MD5 = os.environ["VALVEOFF_STEAMCLIENT_MD5"]
+STEAM_BIN_MD5 = os.environ["VALVEOFF_STEAM_BIN_MD5"]
 UPSTREAM_MANIFEST = "steamdeck_stable_steamrt64"
 LOCAL_MANIFEST = os.environ.get("VALVEOFF_LOCAL_MANIFEST", "steam_client_steamdeck_stable_steamrt64")
 CDN = "http://media.steampowered.com/client/"
@@ -275,6 +351,31 @@ def http_get(url: str, timeout: int = 120) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "valveoff-updater/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+def progress(pct: int, msg: str) -> None:
+    pct = max(0, min(100, int(pct)))
+    print(f"PROGRESS {pct} {msg}", flush=True)
+    log(msg)
+
+
+def file_md5(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def client_files_ok() -> bool:
+    steamclient = STEAM_DIR / "steamrt64" / "steamclient.so"
+    steam_bin = STEAM_DIR / "steamrt64" / "steam"
+    return (
+        file_md5(steamclient) == STEAMCLIENT_MD5
+        and file_md5(steam_bin) == STEAM_BIN_MD5
+    )
 
 
 def steam_running() -> bool:
@@ -350,52 +451,88 @@ def clear_sentinel() -> None:
             log(f"Removed 32-bit sentinel {flag}")
 
 
+def expected_size(name: str) -> int:
+    match = re.search(r"_(\d+)$", name)
+    return int(match.group(1)) if match else 0
+
+
+def package_names(text: str) -> list[str]:
+    names = []
+    seen = set()
+    for key in ("file", "zipvz"):
+        for name in re.findall(rf'"{key}"\s*"([^"]+)"', text):
+            if name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
+def download_one(name: str, index: int, total: int) -> None:
+    dest = CACHE / name
+    want = expected_size(name)
+    if dest.is_file() and dest.stat().st_size > 0 and (want == 0 or dest.stat().st_size == want):
+        progress(5 + int(70 * index / max(total, 1)), f"Cached {index}/{total} {name}")
+        return
+    url = CDN + name
+    req = urllib.request.Request(url, headers={"User-Agent": "valveoff-updater/1.0"})
+    tmp = dest.with_name(dest.name + ".part")
+    got = 0
+    with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+        total_bytes = int(resp.headers.get("Content-Length") or want or 0)
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            got += len(chunk)
+            if total_bytes:
+                inner = int(100 * got / total_bytes)
+                progress(
+                    5 + int(70 * ((index - 1) + inner / 100) / max(total, 1)),
+                    f"Downloading {index}/{total} {name} ({got // 1024} / {total_bytes // 1024} KB)",
+                )
+    if want and tmp.stat().st_size != want:
+        tmp.unlink(missing_ok=True)
+        die(f"{name} size {tmp.stat().st_size if tmp.exists() else 0} != {want}")
+    tmp.replace(dest)
+    progress(5 + int(70 * index / max(total, 1)), f"Ready {index}/{total} {name}")
+
+
 def stage() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
     url = f"{TRACKING}/{TRACKING_SHA}/ClientManifest/{UPSTREAM_MANIFEST}"
-    log(f"Fetching pinned manifest {url}")
+    progress(2, f"Fetching pinned manifest {url}")
     text = http_get(url, timeout=60).decode("utf-8", errors="ignore")
     match = re.search(r'"version"\s*"(\d+)"', text)
     if not match or match.group(1) != TARGET:
         die(f"Pinned manifest version is {match.group(1) if match else '?'} not {TARGET}")
     (CACHE / "steam_client_steamdeck_stable_steamrt64").write_text(text)
-    files = []
-    seen = set()
-    for name in re.findall(r'"file"\s*"([^"]+)"', text):
-        if name not in seen:
-            seen.add(name)
-            files.append(name)
+    (CACHE / LOCAL_MANIFEST).write_text(text)
+    files = package_names(text)
     if not files:
         die("Pinned manifest has no package files")
+    if not any(".zip.vz." in name for name in files):
+        die("Pinned manifest has no zipvz packages. Steam would get HTTP 404.")
 
-    def one(name: str) -> None:
-        dest = CACHE / name
-        if dest.is_file() and dest.stat().st_size > 0:
-            return
-        data = http_get(CDN + name)
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        tmp.write_bytes(data)
-        tmp.rename(dest)
-
-    log(f"Downloading {len(files)} client packages")
+    progress(5, f"Downloading {len(files)} Steam client packages, including zipvz")
     failed = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {pool.submit(one, name): name for name in files}
-        for fut in as_completed(futs):
-            name = futs[fut]
-            try:
-                fut.result()
-                log(f"  ready {name}")
-            except Exception as exc:
-                failed.append(f"{name}: {exc}")
+    # Sequential downloads keep the progress line readable on a slow connection.
+    for index, name in enumerate(files, start=1):
+        try:
+            download_one(name, index, len(files))
+        except Exception as exc:
+            failed.append(f"{name}: {exc}")
     if failed:
         die("Package download failed:\n  " + "\n  ".join(failed))
     (CACHE / ".pin.json").write_text(json.dumps({"version": TARGET, "sha": TRACKING_SHA}))
+    progress(76, "All pinned Steam packages are cached")
 
 
 class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
-        log("pkg " + (fmt % args))
+        message = fmt % args
+        if " 404 " in message or "code 404" in message:
+            log("pkg " + message)
 
 
 def serve() -> ThreadingHTTPServer:
@@ -424,6 +561,62 @@ def steam_sh() -> str:
     return ""
 
 
+def mark_client_stale() -> None:
+    # A false pin can leave the manifest at TARGET while the binaries stay old.
+    # Steam then believes it is already current. Mark the installed version stale
+    # so the bootstrap downloads and extracts the pinned packages again.
+    pkg = STEAM_DIR / "package"
+    pkg.mkdir(parents=True, exist_ok=True)
+    for name in manifest_names():
+        for path in (pkg / name, pkg / f"{name}.manifest"):
+            if not path.is_file():
+                continue
+            text = path.read_text(errors="ignore")
+            text = re.sub(r'("version"\s*")\d+(")', r"\g<1>1\2", text, count=1)
+            path.write_text(text)
+            log(f"Marked {path.name} stale so Steam reinstalls {TARGET}")
+    (pkg / "beta").write_text("steamdeck_stable")
+
+
+def tail_bootstrap(stop: threading.Event) -> None:
+    path = STEAM_DIR / "logs" / "bootstrap_log.txt"
+    last = 0
+    if path.is_file():
+        last = path.stat().st_size
+    while not stop.is_set():
+        try:
+            if path.is_file():
+                size = path.stat().st_size
+                if size < last:
+                    last = 0
+                if size > last:
+                    with path.open("r", errors="ignore") as handle:
+                        handle.seek(last)
+                        chunk = handle.read()
+                        last = handle.tell()
+                    for line in chunk.splitlines():
+                        if any(
+                            key in line
+                            for key in (
+                                "Downloading update",
+                                "Extracting package",
+                                "Update complete",
+                                "Verifying",
+                                "Error:",
+                                "missing or incorrect size",
+                            )
+                        ):
+                            log("bootstrap | " + line.split("] ", 1)[-1])
+                            match = re.search(r"Downloading update \(([0-9,]+) of ([0-9,]+) KB\)", line)
+                            if match:
+                                done = int(match.group(1).replace(",", ""))
+                                total = int(match.group(2).replace(",", "")) or 1
+                                progress(78 + int(16 * done / total), f"Steam installing packages {done} / {total} KB")
+        except OSError:
+            pass
+        stop.wait(0.4)
+
+
 def apply() -> None:
     pkg = STEAM_DIR / "package"
     pkg.mkdir(parents=True, exist_ok=True)
@@ -434,14 +627,15 @@ def apply() -> None:
 
     clear_sentinel()
     remove_steam_cfg()
-
-    manifest = (CACHE / "steam_client_steamdeck_stable_steamrt64").read_text()
-    for name in manifest_names():
-        (pkg / name).write_text(manifest)
-        (pkg / f"{name}.manifest").write_text(manifest)
-    (pkg / "beta").write_text("steamdeck_stable")
+    # Do not write the target manifest before Steam extracts packages.
+    # If the manifest already says TARGET, Steam can skip a real reinstall.
+    if read_version() == TARGET or not client_files_ok():
+        mark_client_stale()
 
     server = serve()
+    stop = threading.Event()
+    watcher = threading.Thread(target=tail_bootstrap, args=(stop,), daemon=True)
+    watcher.start()
     try:
         env = {
             key: os.environ[key]
@@ -464,37 +658,57 @@ def apply() -> None:
             f"http://127.0.0.1:{PORT}/",
             "-exitsteam",
         ]
-        log("Applying Steam client " + TARGET)
-        proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
-        if proc.stdout:
-            for line in proc.stdout.splitlines():
+        progress(78, "Applying Steam client " + TARGET)
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
                 log("steam | " + line)
-        if proc.stderr:
-            for line in proc.stderr.splitlines():
-                log("steam | " + line)
+        rc = proc.wait()
+        log(f"steam.sh exited {rc}")
     finally:
+        stop.set()
+        watcher.join(timeout=2)
         server.shutdown()
         server.server_close()
 
+    deadline = time.time() + 20
+    while time.time() < deadline and not client_files_ok():
+        time.sleep(1)
+
     got = read_version()
-    if got != TARGET:
-        die(f"Client is {got or 'unknown'} after apply, expected {TARGET}. Backup: {backup}")
+    if got != TARGET or not client_files_ok():
+        die(
+            "Pin did not install the real client files. "
+            f"Manifest {got or 'unknown'}, steamclient {file_md5(STEAM_DIR / 'steamrt64' / 'steamclient.so') or 'missing'}, "
+            f"steam {file_md5(STEAM_DIR / 'steamrt64' / 'steam') or 'missing'}. Backup: {backup}"
+        )
     write_steam_cfg()
     clear_sentinel()
-    log(f"Steam client pinned at {TARGET}")
+    progress(100, f"Steam client pinned at {TARGET}")
 
 
 def main() -> int:
-    if steam_running():
-        die("Close Steam first, then run the pin again.")
     current = read_version()
     log(f"Installed steamrt64 client: {current or 'unknown'}")
     log(f"ValveOFF target: {TARGET}")
-    if current == TARGET:
-        clear_sentinel()
-        write_steam_cfg()
-        log("Already on the compatible client. Updates blocked.")
+    if current == TARGET and client_files_ok():
+        if not steam_running():
+            clear_sentinel()
+            write_steam_cfg()
+        progress(100, "Already on the compatible client. Updates blocked.")
         return 0
+    if steam_running():
+        die("Close Steam first, then run the pin again.")
+    if current == TARGET and not client_files_ok():
+        progress(1, "Manifest matches the pin, but Steam client files are wrong. Reinstalling the same pin.")
     stage()
     apply()
     return 0
@@ -502,12 +716,13 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 PY
 }
 
 run_pin() {
 	local local_manifest="steam_client_steamdeck_stable_steamrt64"
-	local root
+	local root line pct text rc=0
 	require_deck_client
 	root="$(steam_root)"
 	if [ ! -f "$root/package/steam_client_steamdeck_stable_steamrt64.manifest" ] \
@@ -515,18 +730,54 @@ run_pin() {
 		local_manifest="steam_client_steamrt64"
 	fi
 	write_pin_py
+	progress_start "Pinning Steam client to $VALVEOFF_STEAM_VERSION"
+	set +e
 	STEAM_DIR="$root" \
 	VALVEOFF_STEAM_VERSION="$VALVEOFF_STEAM_VERSION" \
 	VALVEOFF_STEAMTRACKING_SHA="$VALVEOFF_STEAMTRACKING_SHA" \
+	VALVEOFF_STEAMCLIENT_MD5="$VALVEOFF_STEAMCLIENT_MD5" \
+	VALVEOFF_STEAM_BIN_MD5="$VALVEOFF_STEAM_BIN_MD5" \
 	VALVEOFF_LOCAL_MANIFEST="$local_manifest" \
-	python3 "$CACHE_DIR/pin_client.py"
+	PYTHONUNBUFFERED=1 \
+	python3 "$CACHE_DIR/pin_client.py" | while IFS= read -r line; do
+		printf '%s\n' "$line"
+		case "$line" in
+			PROGRESS\ *)
+				pct="${line#PROGRESS }"
+				pct="${pct%% *}"
+				text="${line#PROGRESS "$pct" }"
+				progress "$pct" "$text"
+				;;
+		esac
+	done
+	rc=${PIPESTATUS[0]}
+	set -e
+	progress_end
+	[ "$rc" -eq 0 ] || return "$rc"
+	client_files_ok || die "Steam client files still do not match pin $VALVEOFF_STEAM_VERSION."
 }
 
 install_valveoff() {
-	info "Installing ValveOFF from $VALVEOFF_BOOTSTRAP_URL"
-	curl -fsSL "$VALVEOFF_BOOTSTRAP_URL" | bash
+	progress_start "Downloading ValveOFF payload"
+	progress 10 "Installing ValveOFF from $VALVEOFF_BOOTSTRAP_URL"
+	curl -fL --progress-bar "$VALVEOFF_BOOTSTRAP_URL" | bash
 	printf '%s\n' "$VALVEOFF_UPDATE_REV" > "$STAMP"
-	bazzite_gamemode_install
+	if ! payload_files_ok; then
+		progress_end
+		die "ValveOFF payload hash mismatch after download. hammersteam.so, library-inject.so, or config.yaml is missing or corrupt."
+	fi
+	progress 100 "ValveOFF payload matches sojorepo hashes"
+	progress_end
+	ensure_unlocks
+}
+
+ensure_payload() {
+	if payload_files_ok; then
+		info "PayloadCheck: hammersteam.so, library-inject.so, and config.yaml match sojorepo"
+		return 0
+	fi
+	info "Payload missing or hash mismatch. Downloading again from sojorepo bootstrap."
+	install_valveoff
 }
 
 # Same Game Mode unlock as the ValveOFF button "INSTALL GAMEMODE UNLOCK (bazzite)".
@@ -615,11 +866,227 @@ bazzite_gamemode_uninstall() {
 
 payload_needs_update() {
 	local installed=""
-	[ -f "$HOME/.local/share/Hammer/hammersteam.so" ] || return 0
-	[ -f "$HOME/.local/share/Hammer/library-inject.so" ] || return 0
-	[ -f "$HOME/.config/hammersteam/config.yaml" ] || return 0
+	payload_files_ok || return 0
 	[ -f "$STAMP" ] && installed="$(cat "$STAMP")"
 	[ -n "$installed" ] && [ "$installed" != "$VALVEOFF_UPDATE_REV" ]
+}
+
+hook_desktop() {
+	local guard_path="$PREFIX/bin/valveoff-steam-guard"
+	[ -x "$guard_path" ] || return 0
+	python3 - "$guard_path" "$PREFIX/steam-launch" << 'PY'
+import sys
+from pathlib import Path
+guard = sys.argv[1]
+launch_file = Path(sys.argv[2])
+home = Path.home()
+candidates = [
+    home / ".local/share/applications/steam.desktop",
+    home / ".local/share/applications/com.valvesoftware.Steam.desktop",
+    Path("/usr/share/applications/steam.desktop"),
+    Path("/usr/share/applications/com.valvesoftware.Steam.desktop"),
+    Path("/usr/share/applications/bazzite-steam.desktop"),
+    Path("/var/lib/flatpak/exports/share/applications/com.valvesoftware.Steam.desktop"),
+    home / ".local/share/flatpak/exports/share/applications/com.valvesoftware.Steam.desktop",
+]
+user_desktop = home / ".local/share/applications/steam.desktop"
+source = next((path for path in candidates if path.is_file()), None)
+if source is None:
+    raise SystemExit(0)
+if source != user_desktop:
+    user_desktop.parent.mkdir(parents=True, exist_ok=True)
+    user_desktop.write_text(source.read_text(errors="ignore"))
+backup = Path(str(user_desktop) + ".valveoff-backup")
+if not backup.exists():
+    backup.write_text(user_desktop.read_text())
+
+def original_launch(text: str) -> str:
+    for line in text.splitlines():
+        if not line.startswith("Exec=") or "valveoff-steam-guard" in line:
+            continue
+        parts = line[5:].split()
+        cmd = []
+        for part in parts:
+            if part.startswith("steam://") or part in ("%U", "%u", "%f", "%F"):
+                break
+            cmd.append(part)
+        if cmd:
+            return " ".join(cmd)
+    if Path("/usr/bin/bazzite-steam").is_file():
+        return "/usr/bin/bazzite-steam"
+    return "/usr/bin/steam"
+
+launch_file.write_text(original_launch(backup.read_text()) + "\n")
+launch_file.chmod(0o755)
+
+def hook(path: Path) -> None:
+    text = path.read_text()
+    if "valveoff-steam-guard" in text and all(
+        (not line.startswith("Exec=")) or "valveoff-steam-guard" in line or "steam" not in line.lower()
+        for line in text.splitlines()
+    ):
+        return
+    out = []
+    for line in text.splitlines():
+        low = line.lower()
+        if line.startswith("Exec=") and "valveoff-steam-guard" not in line and ("steam" in low or "bazzite-steam" in low):
+            kept = [p for p in line.split()[1:] if p.startswith("steam://") or p in ("%U", "%u")]
+            line = "Exec=" + guard + ((" " + " ".join(kept)) if kept else "")
+        out.append(line)
+    path.write_text("\n".join(out) + "\n")
+    print("hooked", path)
+
+hook(user_desktop)
+for extra in (
+    home / ".local/share/applications/com.valvesoftware.Steam.desktop",
+    home / ".local/share/applications/bazzite-steam.desktop",
+):
+    if extra.is_file() and extra != user_desktop:
+        extra_backup = Path(str(extra) + ".valveoff-backup")
+        if not extra_backup.exists():
+            extra_backup.write_text(extra.read_text())
+        hook(extra)
+PY
+}
+
+steamos_gamemode_ok() {
+	[ "$(host_kind)" = "steamos" ] || return 0
+	[ -f /usr/bin/steam-jupiter ] || return 0
+	grep -q '# >>> hammer-ld-audit >>>' /usr/bin/steam-jupiter 2>/dev/null
+}
+
+steamos_gamemode_install() {
+	local tmp helper
+	[ "$(host_kind)" = "steamos" ] || return 0
+	[ -f /usr/bin/steam-jupiter ] || return 0
+	if steamos_gamemode_ok; then
+		info "SteamOS Game Mode unlock already in place"
+		return 0
+	fi
+	info "Restoring SteamOS Game Mode LD_AUDIT in /usr/bin/steam-jupiter"
+	tmp="$(mktemp)"
+	python3 - "$tmp" << 'PY'
+from pathlib import Path
+import sys
+src = Path("/usr/bin/steam-jupiter").read_text(errors="ignore").splitlines()
+out = []
+inserted = False
+audit = "$HOME/.local/share/Hammer/library-inject.so:$HOME/.local/share/Hammer/hammersteam.so"
+for line in src:
+    if (not inserted) and line.strip().startswith("exec /usr/lib/steam/steam") and "-steamdeck" in line:
+        out.append("# >>> hammer-ld-audit >>>")
+        out.append(f'LD_AUDIT="{audit}"')
+        out.append(f'export LD_AUDIT="{audit}"')
+        out.append("# <<< hammer-ld-audit <<<")
+        inserted = True
+    out.append(line)
+if not inserted:
+    raise SystemExit("steam-jupiter exec line not found")
+Path(sys.argv[1]).write_text("\n".join(out) + "\n")
+PY
+	helper="$(mktemp)"
+	cat > "$helper" << EOF
+#!/usr/bin/env bash
+set -euo pipefail
+relock=0
+if command -v steamos-readonly >/dev/null 2>&1; then
+	if ! touch /usr/bin/.valveoff-write-test 2>/dev/null; then
+		steamos-readonly disable
+		relock=1
+	else
+		rm -f /usr/bin/.valveoff-write-test
+	fi
+fi
+if [ ! -f /usr/bin/steam-jupiter.hammer.bak ]; then
+	cp -a /usr/bin/steam-jupiter /usr/bin/steam-jupiter.hammer.bak
+fi
+install -m 0755 "$tmp" /usr/bin/steam-jupiter
+if [ "\$relock" = "1" ]; then
+	steamos-readonly enable || true
+fi
+EOF
+	chmod 0755 "$helper"
+	if run_root bash "$helper"; then
+		info "SteamOS Game Mode unlock restored"
+	else
+		notify "ValveOFF Updater" "Could not restore Game Mode LD_AUDIT. Unlock sudo and run the updater again."
+	fi
+	rm -f "$tmp" "$helper"
+}
+
+ensure_unlocks() {
+	hook_desktop || true
+	if [ -x "$PREFIX/bin/valveoff-watch" ]; then
+		systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
+	fi
+	if [ "$(host_kind)" = "steamos" ] && ! steamos_gamemode_ok; then
+		local stamp="$CACHE_DIR/gamemode-restore-attempt"
+		local now then_
+		now="$(date +%s)"
+		then_=0
+		[ -f "$stamp" ] && then_="$(cat "$stamp" 2>/dev/null || echo 0)"
+		if [ $((now - then_)) -ge 1800 ]; then
+			printf '%s\n' "$now" > "$stamp"
+			steamos_gamemode_install || true
+		fi
+	else
+		steamos_gamemode_install || true
+	fi
+	bazzite_gamemode_install || true
+}
+
+hammer_maps_loaded() {
+	local pid
+	for pid in $(pgrep -x steam || true); do
+		if grep -q 'hammersteam.so' "/proc/$pid/maps" 2>/dev/null; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+show_load_error() {
+	local body="$1"
+	local log_text=""
+	if [ -f "$HOME/.Hammer.log" ]; then
+		log_text="$(tail -n 80 "$HOME/.Hammer.log")"
+	else
+		log_text="~/.Hammer.log was not created."
+	fi
+	notify "ValveOFF Updater" "$body"
+	printf '%s\n' "$body"
+	printf '%s\n' "$log_text"
+	if have_display && command -v zenity >/dev/null 2>&1; then
+		printf '%s\n\n%s\n' "$body" "$log_text" | zenity --text-info --title="ValveOFF load error" --width=720 --height=480 || true
+	elif have_display && command -v kdialog >/dev/null 2>&1; then
+		kdialog --title "ValveOFF load error" --textbox <(printf '%s\n\n%s\n' "$body" "$log_text") 720 480 || true
+	fi
+}
+
+check_hammer_load() {
+	local waited=0
+	# Give the client time to write ~/.Hammer.log after start.
+	while [ "$waited" -lt 20 ]; do
+		if hammer_maps_loaded && grep -q 'Successfully Loaded' "$HOME/.Hammer.log" 2>/dev/null; then
+			if grep -q 'CUser::CheckAppOwnership: detour skipped' "$HOME/.Hammer.log" 2>/dev/null; then
+				show_load_error "hammersteam.so loaded, but CheckAppOwnership did not hook. Installed games can stay on PURCHASE. See ~/.Hammer.log."
+				return 1
+			fi
+			notify "ValveOFF Updater" "hammersteam.so loaded successfully."
+			return 0
+		fi
+		sleep 1
+		waited=$((waited + 1))
+	done
+	show_load_error "hammersteam.so did not load. Desktop Mode unlock or the Steam pin may be broken."
+	return 1
+}
+
+schedule_hammer_check() {
+	(
+		sleep 2
+		check_hammer_load || true
+	) >/dev/null 2>&1 &
 }
 
 refresh_self() {
@@ -657,8 +1124,19 @@ pin_if_needed() {
 	info "Steam Beta Branch: $VALVEOFF_STEAM_BRANCH"
 	info "Steam Version: ${current:-unknown}"
 	info "ValveOFF pin from valveOFFupdate.sh: $VALVEOFF_STEAM_VERSION"
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
+		if steam_running; then
+			info "Steam client files already match pin $VALVEOFF_STEAM_VERSION."
+			return 0
+		fi
 		run_pin
+		return 0
+	fi
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && ! client_files_ok; then
+		info "Steam manifest says $VALVEOFF_STEAM_VERSION, but the client files are not that build. Reinstalling the same pin."
+		stop_steam
+		run_pin
+		client_files_ok || die "Self-heal failed. Steam client files still do not match pin $VALVEOFF_STEAM_VERSION."
 		return 0
 	fi
 	action="downgrade"
@@ -686,10 +1164,36 @@ status() {
 	echo "Steam Version: ${current:-unknown}"
 	echo "ValveOFF pin: $VALVEOFF_STEAM_VERSION"
 	echo "ValveOFF update rev: $VALVEOFF_UPDATE_REV"
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
 		echo "ClientCompatCheck: compatible"
+	elif [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+		echo "ClientCompatCheck: manifest matches pin, but Steam client files are not the pinned build"
 	else
 		echo "ClientCompatCheck: incompatible — hammersteam.so stays unloaded"
+	fi
+	if payload_files_ok; then
+		echo "PayloadCheck: hammersteam.so, library-inject.so, and config.yaml match sojorepo"
+	else
+		echo "PayloadCheck: missing or hash mismatch"
+	fi
+	if [ "$(host_kind)" = "steamos" ]; then
+		if steamos_gamemode_ok; then
+			echo "GameModeUnlock: steam-jupiter LD_AUDIT present"
+		else
+			echo "GameModeUnlock: steam-jupiter LD_AUDIT missing"
+		fi
+	fi
+	if grep -q 'valveoff-steam-guard' "$HOME/.local/share/applications/steam.desktop" 2>/dev/null; then
+		echo "DesktopUnlock: steam.desktop starts valveoff-steam-guard"
+	else
+		echo "DesktopUnlock: steam.desktop is not hooked"
+	fi
+	if hammer_maps_loaded; then
+		echo "HammerLoad: hammersteam.so is mapped in a running Steam process"
+	elif steam_running; then
+		echo "HammerLoad: Steam is running, but hammersteam.so is not mapped"
+	else
+		echo "HammerLoad: Steam is not running"
 	fi
 }
 
@@ -706,8 +1210,10 @@ check_on_start() {
 	else
 		notify "ValveOFF Updater" "Offline. Using cached pin ${VALVEOFF_STEAM_VERSION}. Steam ${current:-unknown}."
 	fi
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
 		notify "ValveOFF Updater" "Steam ${current} matches pin ${VALVEOFF_STEAM_VERSION}."
+	elif [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+		notify "ValveOFF Updater" "Steam manifest is ${current}, but the client files are not the pinned build."
 	else
 		notify "ValveOFF Updater" "Steam ${current:-unknown} does not match pin ${VALVEOFF_STEAM_VERSION}. hammersteam.so will stay unloaded."
 	fi
@@ -717,16 +1223,21 @@ guard() {
 	local current action
 	check_on_start
 	reload_if_newer guard "$@"
+	ensure_unlocks
 	current="$(client_version)"
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && ! client_files_ok; then
+		notify "ValveOFF Updater" "Steam client files do not match pin ${VALVEOFF_STEAM_VERSION}. Reinstalling the same pin."
+		stop_steam || true
+		run_pin || notify "ValveOFF Updater" "Steam self-heal failed."
+		current="$(client_version)"
+	fi
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
 		if online && payload_needs_update; then
-			notify "ValveOFF Updater" "ValveOFF update ${VALVEOFF_UPDATE_REV} is available."
-			if ask "A ValveOFF update is available (${VALVEOFF_UPDATE_REV}).
-Download hammersteam.so, library-inject.so, config.yaml, and ValveOFF now?"; then
-				install_valveoff || notify "ValveOFF Updater" "ValveOFF download failed."
-			fi
+			notify "ValveOFF Updater" "ValveOFF payload is missing, corrupt, or out of date."
+			ensure_payload || notify "ValveOFF Updater" "ValveOFF download failed."
 		fi
 		unset VALVEOFF_SKIP_HAMMER || true
+		schedule_hammer_check
 		launch_steam "$@"
 	fi
 
@@ -743,9 +1254,10 @@ ${action^} Steam to ${VALVEOFF_STEAM_VERSION} now?"; then
 		if run_pin; then
 			current="$(client_version)"
 		fi
-		if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+		if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
 			install_valveoff || true
 			unset VALVEOFF_SKIP_HAMMER || true
+			schedule_hammer_check
 			launch_steam "$@"
 		fi
 	fi
@@ -755,10 +1267,22 @@ ${action^} Steam to ${VALVEOFF_STEAM_VERSION} now?"; then
 }
 
 watch() {
-	local last="" pid
+	local last="" pid ticks=0
 	notify "ValveOFF Updater" "Watching Steam starts."
+	ensure_unlocks
 	while true; do
 		pid="$(pgrep -n -x steam || true)"
+		ticks=$((ticks + 1))
+		# SteamOS updates wipe LD_AUDIT. Recheck unlocks about every two minutes.
+		if [ $((ticks % 30)) -eq 0 ]; then
+			ensure_unlocks
+			if ! client_files_ok && [ "$(client_version)" = "$VALVEOFF_STEAM_VERSION" ]; then
+				notify "ValveOFF Updater" "Steam client files do not match the pin. Self-heal will run on the next updater start."
+			fi
+			if ! payload_files_ok; then
+				notify "ValveOFF Updater" "hammersteam.so, library-inject.so, or config.yaml is missing or corrupt."
+			fi
+		fi
 		if [ -n "$pid" ] && [ "$pid" != "$last" ]; then
 			last="$pid"
 			# Desktop guard already checked this launch.
@@ -766,6 +1290,7 @@ watch() {
 				now="$(date +%s)"
 				then_="$(cat "$START_STAMP" 2>/dev/null || echo 0)"
 				if [ $((now - then_)) -lt 45 ]; then
+					check_hammer_load || true
 					sleep 5
 					continue
 				fi
@@ -775,6 +1300,7 @@ watch() {
 				reload_if_newer watch
 			fi
 			check_on_start
+			check_hammer_load || true
 		fi
 		if [ -z "$pid" ]; then
 			last=""
@@ -956,13 +1482,11 @@ for extra in (
         hook(extra)
 PY
 
-	# SteamOS keeps /usr read-only. Do not ask for sudo or write steam-jupiter.
-	# On a pin mismatch the start guard launches the inner Steam client without LD_AUDIT.
 	update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 	info "Installed thin ValveOFF client to $PREFIX"
 	info "Host: $(host_kind)"
 	info "Pin and updates come from $VALVEOFF_PUBLIC_URL"
-	bazzite_gamemode_install
+	ensure_unlocks
 }
 
 uninstall_client() {
@@ -1018,15 +1542,17 @@ main() {
 		uninstall-client) uninstall_client ;;
 		update)
 			if online; then refresh_self || true; reload_if_newer update; fi
+			ensure_unlocks
 			pin_if_needed
-			install_valveoff
+			ensure_payload
 			notify "ValveOFF Updater" "ValveOFF is installed for Steam ${VALVEOFF_STEAM_VERSION}."
 			;;
 		"" )
 			install_client
 			if online; then refresh_self || true; fi
+			ensure_unlocks
 			pin_if_needed
-			install_valveoff
+			ensure_payload
 			notify "ValveOFF Updater" "ValveOFF Updater is installed. Pin ${VALVEOFF_STEAM_VERSION}."
 			;;
 		-h|--help|help) usage ;;
