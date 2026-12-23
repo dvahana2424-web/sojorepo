@@ -730,38 +730,8 @@ user_desktop.write_text("\n".join(out) + "\n")
 print("hooked", user_desktop)
 PY
 
-	# SteamOS root is read-only, and steam-jupiter re-exports LD_AUDIT.
-	# The start guard launches the inner Steam client on a pin mismatch, so this patch is optional.
-	if [ -f /usr/bin/steam-jupiter ] && grep -q 'hammer-ld-audit' /usr/bin/steam-jupiter; then
-		if grep -q 'VALVEOFF_SKIP_HAMMER' /usr/bin/steam-jupiter; then
-			info "steam-jupiter already honors VALVEOFF_SKIP_HAMMER"
-		elif sudo -n true 2>/dev/null || sudo -v; then
-			sudo python3 - << 'PY'
-from pathlib import Path
-path = Path("/usr/bin/steam-jupiter")
-text = path.read_text()
-old = '''# >>> hammer-ld-audit >>>
-LD_AUDIT="/home/deck/.local/share/Hammer/library-inject.so:/home/deck/.local/share/Hammer/hammersteam.so"
-export LD_AUDIT="/home/deck/.local/share/Hammer/library-inject.so:/home/deck/.local/share/Hammer/hammersteam.so"
-# <<< hammer-ld-audit <<<'''
-new = '''# >>> hammer-ld-audit >>>
-if [ "${VALVEOFF_SKIP_HAMMER:-0}" = "1" ]; then
-  unset LD_AUDIT
-else
-  LD_AUDIT="$HOME/.local/share/Hammer/library-inject.so:$HOME/.local/share/Hammer/hammersteam.so"
-  export LD_AUDIT
-fi
-# <<< hammer-ld-audit <<<'''
-if old not in text:
-    raise SystemExit("steam-jupiter hammer block was not the expected text; left unchanged")
-path.write_text(text.replace(old, new, 1))
-print("patched", path)
-PY
-		else
-			info "sudo was not available. steam-jupiter still forces LD_AUDIT."
-		fi
-	fi
-
+	# SteamOS keeps /usr read-only. Do not ask for sudo or write steam-jupiter.
+	# On a pin mismatch the start guard launches the inner Steam client without LD_AUDIT.
 	update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 	info "Installed thin ValveOFF client to $PREFIX"
 	info "Pin and updates come from $VALVEOFF_PUBLIC_URL"
