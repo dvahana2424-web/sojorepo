@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Shell installer for the ValveOFF Updater client.
+# Pin and update logic stay in the public valveOFFupdate.sh.
+#
+#   bash install-valveoff-updater.sh
+#   curl -fsSL https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/install-valveoff-updater.sh | bash
+set -euo pipefail
+
+PUBLIC_RAW="${VALVEOFF_PUBLIC_RAW:-https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main}"
+PUBLIC_URL="${VALVEOFF_PUBLIC_URL:-$PUBLIC_RAW/valveOFFupdate.sh}"
+ICON_URL="$PUBLIC_RAW/valveOFFupdater/icons/valveoff-updater.png"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/valveoff-updater"
+CACHE_SH="$CACHE_DIR/valveOFFupdate.sh"
+ICONDIR="$HOME/.local/share/icons/hicolor/256x256/apps"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+
+info() { printf '[valveoff-updater-install] %s\n' "$*"; }
+die() { printf '[valveoff-updater-install] ERROR: %s\n' "$*" >&2; exit 1; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "Missing $1"; }
+need curl
+need bash
+need python3
+
+mkdir -p "$CACHE_DIR" "$ICONDIR" "$HOME/.local/share/icons/hicolor/48x48/apps"
+
+install_icon() {
+	local dest256="$ICONDIR/valveoff-updater.png"
+	local dest48="$HOME/.local/share/icons/hicolor/48x48/apps/valveoff-updater.png"
+	if [ -f "$HERE/icons/valveoff-updater.png" ]; then
+		cp -f "$HERE/icons/valveoff-updater.png" "$dest256"
+	elif [ -f "$HERE/valveOFFupdater/icons/valveoff-updater.png" ]; then
+		cp -f "$HERE/valveOFFupdater/icons/valveoff-updater.png" "$dest256"
+	elif curl -fsSL --max-time 20 "$ICON_URL" -o "$dest256"; then
+		:
+	else
+		info "Icon download skipped."
+		return 0
+	fi
+	cp -f "$dest256" "$dest48"
+}
+
+fetch_script() {
+	local tmp
+	tmp="$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
+	if curl -fsSL --max-time 20 "$PUBLIC_URL" -o "$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$tmp"; then
+		mv -f "$tmp" "$CACHE_SH"
+		info "Downloaded $PUBLIC_URL"
+		return 0
+	fi
+	rm -f "$tmp"
+	if [ -f "$HERE/valveOFFupdate.sh" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$HERE/valveOFFupdate.sh"; then
+		cp -f "$HERE/valveOFFupdate.sh" "$CACHE_SH"
+		info "Public download unavailable. Using local valveOFFupdate.sh."
+		return 0
+	fi
+	if [ -f "$HERE/../valveOFFupdate.sh" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$HERE/../valveOFFupdate.sh"; then
+		cp -f "$HERE/../valveOFFupdate.sh" "$CACHE_SH"
+		info "Public download unavailable. Using local valveOFFupdate.sh."
+		return 0
+	fi
+	die "Could not download $PUBLIC_URL"
+}
+
+install_icon
+fetch_script
+chmod +x "$CACHE_SH"
+bash "$CACHE_SH" install-client
+info "ValveOFF Updater installed."
+info "Steam start checks read the pin from $PUBLIC_URL"
+info "Uninstall with: bash uninstall-valveoff-updater.sh"
