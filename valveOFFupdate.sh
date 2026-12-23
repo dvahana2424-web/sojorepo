@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.9"
+VALVEOFF_UPDATE_REV="2026.12.23.10"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -184,7 +184,9 @@ running_steam_version() {
 	for pid in $(pgrep -x steamwebhelper || true) $(pgrep -x steam || true); do
 		[ -r "/proc/$pid/cmdline" ] || continue
 		ver="$(tr '\0' ' ' < "/proc/$pid/cmdline" | grep -oE 'buildid=[0-9]+' | head -1 | cut -d= -f2)"
-		if [ -n "$ver" ]; then
+		# Version 1 is the stale-manifest marker used during pin/downgrade.
+		# Steam then reports buildid=1 even though that is not a real client.
+		if [ -n "$ver" ] && [ "$ver" != "1" ]; then
 			printf '%s\n' "$ver"
 			return 0
 		fi
@@ -867,6 +869,38 @@ def remove_installed() -> None:
         log(f"Removed {path.name} so Steam reinstalls the client files")
 
 
+def backup_package(pkg: Path, backup: Path) -> None:
+    # package/tmp is Steam's extract scratch. After a downgrade or a failed
+    # pin it can contain dangling *_ symlinks. copytree follows those by
+    # default and aborts the pin before Steam is reinstalled.
+    def ignore(directory: str, names: list[str]) -> list[str]:
+        if Path(directory).resolve() == pkg.resolve() and "tmp" in names:
+            return ["tmp"]
+        return []
+
+    shutil.copytree(
+        pkg,
+        backup,
+        symlinks=True,
+        ignore=ignore,
+        ignore_dangling_symlinks=True,
+    )
+
+
+def restore_package_manifests(backup: Path) -> None:
+    pkg = STEAM_DIR / "package"
+    if not backup.is_dir():
+        return
+    pkg.mkdir(parents=True, exist_ok=True)
+    for src in backup.iterdir():
+        if not src.is_file():
+            continue
+        name = src.name
+        if name == "beta" or name.endswith(".manifest") or name.endswith(".installed") or name.startswith("steam_client_"):
+            shutil.copy2(src, pkg / name)
+            log(f"Restored {name} from {backup.name}")
+
+
 def mark_client_stale() -> None:
     # A false pin can leave the manifest at TARGET while the binaries stay old.
     # Steam then believes it is already current. Mark the installed version stale
@@ -931,85 +965,96 @@ def apply() -> None:
     pkg = STEAM_DIR / "package"
     pkg.mkdir(parents=True, exist_ok=True)
     backup = STEAM_DIR / f"package.valveoff-backup-{int(time.time())}"
-    if any(pkg.iterdir()):
-        shutil.copytree(pkg, backup)
-        log(f"Backed up package/ to {backup.name}")
-
-    clear_sentinel()
-    remove_steam_cfg()
-    # Do not write the target manifest before Steam extracts packages.
-    # If the manifest already says TARGET, Steam can skip a real reinstall.
-    # Keep steamrt64/steam in place. Removing it makes steam.sh fall back to
-    # the old ubuntu12_32 bootstrap, which can report success without writing
-    # the real steamrt64 client files.
-    if FORCE or read_version() == TARGET or not client_files_ok():
-        mark_client_stale()
-        remove_installed()
-
-    server = serve()
-    stop = threading.Event()
-    watcher = threading.Thread(target=tail_bootstrap, args=(stop,), daemon=True)
-    watcher.start()
+    backed_up = False
+    cfg_removed = False
     try:
-        env = {
-            key: os.environ[key]
-            for key in (
-                "HOME", "USER", "LOGNAME", "PATH", "DISPLAY", "WAYLAND_DISPLAY",
-                "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL",
-                "XAUTHORITY",
+        if any(pkg.iterdir()):
+            backup_package(pkg, backup)
+            backed_up = True
+            log(f"Backed up package/ to {backup.name}")
+
+        clear_sentinel()
+        remove_steam_cfg()
+        cfg_removed = True
+        # Do not write the target manifest before Steam extracts packages.
+        # If the manifest already says TARGET, Steam can skip a real reinstall.
+        # Keep steamrt64/steam in place. Removing it makes steam.sh fall back to
+        # the old ubuntu12_32 bootstrap, which can report success without writing
+        # the real steamrt64 client files.
+        if FORCE or read_version() == TARGET or not client_files_ok():
+            mark_client_stale()
+            remove_installed()
+
+        server = serve()
+        stop = threading.Event()
+        watcher = threading.Thread(target=tail_bootstrap, args=(stop,), daemon=True)
+        watcher.start()
+        try:
+            env = {
+                key: os.environ[key]
+                for key in (
+                    "HOME", "USER", "LOGNAME", "PATH", "DISPLAY", "WAYLAND_DISPLAY",
+                    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL",
+                    "XAUTHORITY",
+                )
+                if key in os.environ
+            }
+            env["LD_AUDIT"] = ""
+            env["LD_PRELOAD"] = ""
+            env["VALVEOFF_SKIP_HAMMER"] = "1"
+            cmd = [
+                steam_sh(),
+                "-textmode",
+                "-forcesteamupdate",
+                "-forcepackagedownload",
+                "-overridepackageurl",
+                f"http://127.0.0.1:{PORT}/",
+                "-exitsteam",
+            ]
+            progress(78, "Applying Steam client " + TARGET)
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
-            if key in os.environ
-        }
-        env["LD_AUDIT"] = ""
-        env["LD_PRELOAD"] = ""
-        env["VALVEOFF_SKIP_HAMMER"] = "1"
-        cmd = [
-            steam_sh(),
-            "-textmode",
-            "-forcesteamupdate",
-            "-forcepackagedownload",
-            "-overridepackageurl",
-            f"http://127.0.0.1:{PORT}/",
-            "-exitsteam",
-        ]
-        progress(78, "Applying Steam client " + TARGET)
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                log("steam | " + line)
-        rc = proc.wait()
-        log(f"steam.sh exited {rc}")
-        if rc != 0:
-            log("steam.sh exit is ignored if the pinned client files are present")
-    finally:
-        stop.set()
-        watcher.join(timeout=2)
-        server.shutdown()
-        server.server_close()
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    log("steam | " + line)
+            rc = proc.wait()
+            log(f"steam.sh exited {rc}")
+            if rc != 0:
+                log("steam.sh exit is ignored if the pinned client files are present")
+        finally:
+            stop.set()
+            watcher.join(timeout=2)
+            server.shutdown()
+            server.server_close()
 
-    deadline = time.time() + 60
-    while time.time() < deadline and not client_files_ok():
-        time.sleep(1)
+        deadline = time.time() + 60
+        while time.time() < deadline and not client_files_ok():
+            time.sleep(1)
 
-    got = read_version()
-    if got != TARGET or not client_files_ok():
-        die(
-            "Pin did not install the real client files. "
-            f"Manifest {got or 'unknown'}, steamclient {file_md5(STEAM_DIR / 'steamrt64' / 'steamclient.so') or 'missing'}, "
-            f"steam {file_md5(STEAM_DIR / 'steamrt64' / 'steam') or 'missing'}. Backup: {backup}"
-        )
-    write_steam_cfg()
-    clear_sentinel()
-    progress(100, f"Steam client pinned at {TARGET}")
-    ok_done(f"pin_client.py Steam {TARGET}")
+        got = read_version()
+        if got != TARGET or not client_files_ok():
+            die(
+                "Pin did not install the real client files. "
+                f"Manifest {got or 'unknown'}, steamclient {file_md5(STEAM_DIR / 'steamrt64' / 'steamclient.so') or 'missing'}, "
+                f"steam {file_md5(STEAM_DIR / 'steamrt64' / 'steam') or 'missing'}. Backup: {backup}"
+            )
+        write_steam_cfg()
+        clear_sentinel()
+        progress(100, f"Steam client pinned at {TARGET}")
+        ok_done(f"pin_client.py Steam {TARGET}")
+    except BaseException:
+        if backed_up:
+            restore_package_manifests(backup)
+        if cfg_removed:
+            write_steam_cfg()
+        raise
 
 
 def main() -> int:
