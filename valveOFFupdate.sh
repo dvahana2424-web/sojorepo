@@ -1,1 +1,826 @@
+#!/usr/bin/env bash
+# VALVEOFF_UPDATE_SH=1
+# Public ValveOFF update script. This file is the only source of truth for the
+# Steam pin, the ValveOFF download, and the on-start check.
+#
+#   curl -fsSL https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/valveOFFupdate.sh | bash
+#
+# Change the values below when the working Steam client or ValveOFF payload changes.
+# The installed updater client does not need to be rebuilt for that.
+VALVEOFF_UPDATE_REV="2026.12.23.2"
+VALVEOFF_STEAM_BRANCH="Stable Client"
+VALVEOFF_STEAM_VERSION="1797451042"
+VALVEOFF_STEAMTRACKING_SHA="2c67e52d882b5795aa2bd54b05a9cd7a99a1680f"
+VALVEOFF_BOOTSTRAP_URL="https://raw.githubusercontent.com/dvahana2424-web/hammerdeckydowngrade/steamrt64-1797451042/bootstrap"
+VALVEOFF_PUBLIC_URL="https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/valveOFFupdate.sh"
 
+set -euo pipefail
+
+PREFIX="${VALVEOFF_UPDATER_HOME:-$HOME/.local/share/ValveOFF-Updater}"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/valveoff-updater"
+CACHE_SH="$CACHE_DIR/valveOFFupdate.sh"
+STAMP="$CACHE_DIR/installed-rev"
+START_STAMP="$CACHE_DIR/last-start-check"
+LOG="$HOME/.valveoff-updater.log"
+ICON="$HOME/.local/share/icons/hicolor/256x256/apps/valveoff-updater.png"
+
+mkdir -p "$CACHE_DIR"
+
+log() { printf '%s %s\n' "$(date -Iseconds)" "$*" >> "$LOG"; }
+info() { printf '[valveoff] %s\n' "$*"; }
+die() { printf '[valveoff] ERROR: %s\n' "$*" >&2; exit 1; }
+
+have_display() {
+	[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
+}
+
+notify() {
+	local title="$1"
+	local body="$2"
+	log "notify: $title — $body"
+	if command -v notify-send >/dev/null 2>&1; then
+		notify-send --app-name="ValveOFF Updater" --icon="${ICON}" "$title" "$body" >/dev/null 2>&1 && return 0
+	fi
+	if have_display && command -v kdialog >/dev/null 2>&1; then
+		kdialog --title "$title" --passivepopup "$body" 8 >/dev/null 2>&1 && return 0
+	fi
+	if have_display && command -v zenity >/dev/null 2>&1; then
+		zenity --notification --text="$title: $body" >/dev/null 2>&1 && return 0
+	fi
+	printf '%s: %s\n' "$title" "$body"
+}
+
+ask() {
+	local text="$1"
+	if have_display && command -v zenity >/dev/null 2>&1; then
+		zenity --question --title="ValveOFF Updater" --width=460 --text="$text"
+		return $?
+	fi
+	if have_display && command -v kdialog >/dev/null 2>&1; then
+		kdialog --title "ValveOFF Updater" --yesno "$text"
+		return $?
+	fi
+	printf '%s\n' "$text"
+	printf 'Continue? [y/N] '
+	local ans=""
+	read -r ans || true
+	[[ "$ans" == "y" || "$ans" == "Y" ]]
+}
+
+online() {
+	curl -fsSL --max-time 8 -o /dev/null "$VALVEOFF_PUBLIC_URL"
+}
+
+steam_roots() {
+	local root
+	for root in \
+		"${STEAM_DIR:-}" \
+		"$HOME/.local/share/Steam" \
+		"$HOME/.steam/steam" \
+		"$HOME/.steam/root" \
+		"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+	do
+		[ -n "$root" ] && [ -d "$root" ] && printf '%s\n' "$root"
+	done | awk 'NF && !seen[$0]++'
+}
+
+client_version() {
+	local root file
+	while IFS= read -r root; do
+		for file in \
+			"$root/package/steam_client_steamdeck_stable_steamrt64.manifest" \
+			"$root/package/steam_client_steamdeck_stable_steamrt64" \
+			"$root/package/steam_client_steamrt64.manifest" \
+			"$root/package/steam_client_ubuntu12.manifest"
+		do
+			if [ -f "$file" ]; then
+				grep -m1 '"version"' "$file" | awk -F'"' '{print $4}'
+				return 0
+			fi
+		done
+	done < <(steam_roots)
+	echo ""
+}
+
+steam_running() {
+	pgrep -x steam >/dev/null 2>&1 || pgrep -x steamwebhelper >/dev/null 2>&1
+}
+
+stop_steam() {
+	if steam_running; then
+		info "Closing Steam"
+		steam -shutdown >/dev/null 2>&1 || true
+		sleep 3
+	fi
+	if steam_running; then
+		die "Steam is still running. Exit Steam and try again."
+	fi
+}
+
+steam_bin() {
+	if [ -x /usr/bin/steam ]; then
+		echo /usr/bin/steam
+	elif command -v steam >/dev/null 2>&1; then
+		command -v steam
+	elif command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then
+		echo "flatpak run com.valvesoftware.Steam"
+	else
+		echo /usr/bin/steam
+	fi
+}
+
+launch_steam() {
+	local bin
+	bin="$(steam_bin)"
+	# shellcheck disable=SC2086
+	exec $bin "$@"
+}
+
+write_pin_py() {
+	cat > "$CACHE_DIR/pin_client.py" << 'PY'
+#!/usr/bin/env python3
+"""Pin the Steam client to the version declared by valveOFFupdate.sh."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+TARGET = os.environ["VALVEOFF_STEAM_VERSION"]
+TRACKING_SHA = os.environ["VALVEOFF_STEAMTRACKING_SHA"]
+UPSTREAM_MANIFEST = "steamdeck_stable_steamrt64"
+LOCAL_MANIFEST = "steam_client_steamdeck_stable_steamrt64"
+CDN = "http://media.steampowered.com/client/"
+TRACKING = "https://raw.githubusercontent.com/SteamTracking/SteamTracking"
+PORT = 1667
+HOME = Path(os.environ["HOME"])
+
+
+def steam_dir() -> Path:
+    for candidate in (
+        os.environ.get("STEAM_DIR", ""),
+        str(HOME / ".local" / "share" / "Steam"),
+        str(HOME / ".steam" / "steam"),
+        str(HOME / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam"),
+    ):
+        if candidate and Path(candidate).is_dir():
+            return Path(candidate)
+    return HOME / ".local" / "share" / "Steam"
+
+
+STEAM_DIR = steam_dir()
+CACHE = HOME / ".cache" / "valveoff-updater" / f"{LOCAL_MANIFEST}-{TARGET}"
+
+
+def log(msg: str) -> None:
+    print(f"[valveoff-pin] {msg}", flush=True)
+
+
+def die(msg: str) -> None:
+    print(f"[valveoff-pin] ERROR: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def http_get(url: str, timeout: int = 120) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "valveoff-updater/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def steam_running() -> bool:
+    for prog in ("steam", "steamwebhelper", "reaper"):
+        try:
+            out = subprocess.check_output(["pgrep", "-x", prog], text=True)
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            continue
+        for pid_s in out.split():
+            try:
+                state = Path(f"/proc/{pid_s}/stat").read_text().split()[2]
+            except OSError:
+                continue
+            if state != "Z":
+                return True
+    return False
+
+
+def read_version() -> str:
+    manifest = STEAM_DIR / "package" / f"{LOCAL_MANIFEST}.manifest"
+    if not manifest.is_file():
+        manifest = STEAM_DIR / "package" / LOCAL_MANIFEST
+    if not manifest.is_file():
+        return ""
+    match = re.search(r'"version"\s*"(\d+)"', manifest.read_text(errors="ignore"))
+    return match.group(1) if match else ""
+
+
+def cfg_paths() -> list[Path]:
+    paths = []
+    for base in (STEAM_DIR, HOME / ".steam" / "steam", HOME / ".steam" / "root"):
+        path = base / "steam.cfg"
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def remove_steam_cfg() -> None:
+    for path in cfg_paths():
+        if path.exists() or path.is_symlink():
+            path.unlink()
+            log(f"Removed {path}")
+
+
+def write_steam_cfg() -> None:
+    text = "BootStrapperInhibitAll=enable\nBootStrapperForceSelfUpdate=disable\n"
+    STEAM_DIR.mkdir(parents=True, exist_ok=True)
+    target = STEAM_DIR / "steam.cfg"
+    target.write_text(text)
+    log(f"Wrote {target} (Steam client updates blocked)")
+
+
+def clear_sentinel() -> None:
+    for base in (STEAM_DIR, HOME / ".steam" / "steam", HOME / ".steam" / "root"):
+        flag = base / ".steam-disable-steamrt64-client"
+        if flag.exists() or flag.is_symlink():
+            flag.unlink()
+            log(f"Removed 32-bit sentinel {flag}")
+
+
+def stage() -> None:
+    CACHE.mkdir(parents=True, exist_ok=True)
+    url = f"{TRACKING}/{TRACKING_SHA}/ClientManifest/{UPSTREAM_MANIFEST}"
+    log(f"Fetching pinned manifest {url}")
+    text = http_get(url, timeout=60).decode("utf-8", errors="ignore")
+    match = re.search(r'"version"\s*"(\d+)"', text)
+    if not match or match.group(1) != TARGET:
+        die(f"Pinned manifest version is {match.group(1) if match else '?'} not {TARGET}")
+    (CACHE / LOCAL_MANIFEST).write_text(text)
+    files = []
+    seen = set()
+    for name in re.findall(r'"file"\s*"([^"]+)"', text):
+        if name not in seen:
+            seen.add(name)
+            files.append(name)
+    if not files:
+        die("Pinned manifest has no package files")
+
+    def one(name: str) -> None:
+        dest = CACHE / name
+        if dest.is_file() and dest.stat().st_size > 0:
+            return
+        data = http_get(CDN + name)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        tmp.write_bytes(data)
+        tmp.rename(dest)
+
+    log(f"Downloading {len(files)} client packages")
+    failed = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {pool.submit(one, name): name for name in files}
+        for fut in as_completed(futs):
+            name = futs[fut]
+            try:
+                fut.result()
+                log(f"  ready {name}")
+            except Exception as exc:
+                failed.append(f"{name}: {exc}")
+    if failed:
+        die("Package download failed:\n  " + "\n  ".join(failed))
+    (CACHE / ".pin.json").write_text(json.dumps({"version": TARGET, "sha": TRACKING_SHA}))
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def log_message(self, fmt: str, *args) -> None:
+        log("pkg " + (fmt % args))
+
+
+def serve() -> ThreadingHTTPServer:
+    class _H(Handler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(CACHE), **kwargs)
+
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), _H)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"Package server http://127.0.0.1:{PORT}/")
+    return server
+
+
+def steam_sh() -> str:
+    for candidate in (
+        HOME / ".steam" / "steam" / "steam.sh",
+        STEAM_DIR / "steam.sh",
+        Path("/usr/lib/steam/bin_steam.sh"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    die("steam.sh not found")
+    return ""
+
+
+def apply() -> None:
+    pkg = STEAM_DIR / "package"
+    pkg.mkdir(parents=True, exist_ok=True)
+    backup = STEAM_DIR / f"package.valveoff-backup-{int(time.time())}"
+    if any(pkg.iterdir()):
+        shutil.copytree(pkg, backup)
+        log(f"Backed up package/ to {backup.name}")
+
+    clear_sentinel()
+    remove_steam_cfg()
+
+    manifest = (CACHE / LOCAL_MANIFEST).read_text()
+    (pkg / LOCAL_MANIFEST).write_text(manifest)
+    (pkg / f"{LOCAL_MANIFEST}.manifest").write_text(manifest)
+    (pkg / "beta").write_text("steamdeck_stable")
+
+    server = serve()
+    try:
+        env = {
+            key: os.environ[key]
+            for key in (
+                "HOME", "USER", "LOGNAME", "PATH", "DISPLAY", "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL",
+                "XAUTHORITY",
+            )
+            if key in os.environ
+        }
+        env["LD_AUDIT"] = ""
+        env["LD_PRELOAD"] = ""
+        env["VALVEOFF_SKIP_HAMMER"] = "1"
+        cmd = [
+            steam_sh(),
+            "-textmode",
+            "-forcesteamupdate",
+            "-forcepackagedownload",
+            "-overridepackageurl",
+            f"http://127.0.0.1:{PORT}/",
+            "-exitsteam",
+        ]
+        log("Applying Steam client " + TARGET)
+        proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
+        if proc.stdout:
+            for line in proc.stdout.splitlines():
+                log("steam | " + line)
+        if proc.stderr:
+            for line in proc.stderr.splitlines():
+                log("steam | " + line)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    got = read_version()
+    if got != TARGET:
+        die(f"Client is {got or 'unknown'} after apply, expected {TARGET}. Backup: {backup}")
+    write_steam_cfg()
+    clear_sentinel()
+    log(f"Steam client pinned at {TARGET}")
+
+
+def main() -> int:
+    if steam_running():
+        die("Close Steam first, then run the pin again.")
+    current = read_version()
+    log(f"Installed steamrt64 client: {current or 'unknown'}")
+    log(f"ValveOFF target: {TARGET}")
+    if current == TARGET:
+        clear_sentinel()
+        write_steam_cfg()
+        log("Already on the compatible client. Updates blocked.")
+        return 0
+    stage()
+    apply()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+}
+
+run_pin() {
+	write_pin_py
+	VALVEOFF_STEAM_VERSION="$VALVEOFF_STEAM_VERSION" \
+	VALVEOFF_STEAMTRACKING_SHA="$VALVEOFF_STEAMTRACKING_SHA" \
+	python3 "$CACHE_DIR/pin_client.py"
+}
+
+install_valveoff() {
+	info "Installing ValveOFF from $VALVEOFF_BOOTSTRAP_URL"
+	curl -fsSL "$VALVEOFF_BOOTSTRAP_URL" | bash
+	printf '%s\n' "$VALVEOFF_UPDATE_REV" > "$STAMP"
+}
+
+payload_needs_update() {
+	local installed=""
+	[ -f "$STAMP" ] && installed="$(cat "$STAMP")"
+	[ "$installed" != "$VALVEOFF_UPDATE_REV" ] && return 0
+	[ -f "$HOME/.local/share/Hammer/hammersteam.so" ] || return 0
+	[ -f "$HOME/.local/share/Hammer/library-inject.so" ] || return 0
+	[ -f "$HOME/.config/hammersteam/config.yaml" ] || return 0
+	return 1
+}
+
+refresh_self() {
+	local tmp
+	tmp="$(mktemp "$CACHE_DIR/valveOFFupdate.XXXXXX")"
+	if curl -fsSL --max-time 20 "$VALVEOFF_PUBLIC_URL" -o "$tmp" \
+		&& grep -q '^# VALVEOFF_UPDATE_SH=1$' "$tmp" \
+		&& grep -q '^VALVEOFF_STEAM_VERSION=' "$tmp"; then
+		mv -f "$tmp" "$CACHE_SH"
+		chmod +x "$CACHE_SH"
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
+
+# If a newer public script was downloaded, continue in that script.
+reload_if_newer() {
+	local cmd="$1"
+	shift || true
+	if [ "${VALVEOFF_RELOADED:-0}" = "1" ]; then
+		return 0
+	fi
+	if [ -f "$CACHE_SH" ] && ! cmp -s "$CACHE_SH" "$0"; then
+		export VALVEOFF_RELOADED=1
+		exec bash "$CACHE_SH" "$cmd" "$@"
+	fi
+}
+
+pin_if_needed() {
+	local current action
+	current="$(client_version)"
+	info "Steam Beta Branch: $VALVEOFF_STEAM_BRANCH"
+	info "Steam Version: ${current:-unknown}"
+	info "ValveOFF pin from valveOFFupdate.sh: $VALVEOFF_STEAM_VERSION"
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+		run_pin
+		return 0
+	fi
+	action="downgrade"
+	if [ -n "$current" ] && [ "$current" -lt "$VALVEOFF_STEAM_VERSION" ] 2>/dev/null; then
+		action="upgrade"
+	fi
+	if ! ask "Steam client is ${current:-unknown}.
+ValveOFF needs Steam Version ${VALVEOFF_STEAM_VERSION} (${VALVEOFF_STEAM_BRANCH}).
+
+${action^} the Steam client to ${VALVEOFF_STEAM_VERSION} now?
+steam.cfg will be removed before the ${action}, then written again."; then
+		die "Client was not changed. hammersteam.so stays unloaded until the client is ${VALVEOFF_STEAM_VERSION}."
+	fi
+	stop_steam
+	run_pin
+	current="$(client_version)"
+	[ "$current" = "$VALVEOFF_STEAM_VERSION" ] || die "Pin failed. Client is ${current:-unknown}."
+}
+
+status() {
+	local current
+	current="$(client_version)"
+	echo "Steam Beta Branch: $VALVEOFF_STEAM_BRANCH"
+	echo "Steam Version: ${current:-unknown}"
+	echo "ValveOFF pin: $VALVEOFF_STEAM_VERSION"
+	echo "ValveOFF update rev: $VALVEOFF_UPDATE_REV"
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+		echo "ClientCompatCheck: compatible"
+	else
+		echo "ClientCompatCheck: incompatible — hammersteam.so stays unloaded"
+	fi
+}
+
+check_on_start() {
+	local current net="offline"
+	current="$(client_version)"
+	if online; then
+		net="online"
+		refresh_self || true
+	fi
+	printf '%s\n' "$(date +%s)" > "$START_STAMP"
+	if [ "$net" = "online" ]; then
+		notify "ValveOFF Updater" "Online. Steam ${current:-unknown}. Pin ${VALVEOFF_STEAM_VERSION}."
+	else
+		notify "ValveOFF Updater" "Offline. Using cached pin ${VALVEOFF_STEAM_VERSION}. Steam ${current:-unknown}."
+	fi
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+		notify "ValveOFF Updater" "Steam ${current} matches pin ${VALVEOFF_STEAM_VERSION}."
+	else
+		notify "ValveOFF Updater" "Steam ${current:-unknown} does not match pin ${VALVEOFF_STEAM_VERSION}. hammersteam.so will stay unloaded."
+	fi
+}
+
+guard() {
+	local current action
+	check_on_start
+	reload_if_newer guard "$@"
+	current="$(client_version)"
+	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+		if online && payload_needs_update; then
+			notify "ValveOFF Updater" "ValveOFF update ${VALVEOFF_UPDATE_REV} is available."
+			if ask "A ValveOFF update is available (${VALVEOFF_UPDATE_REV}).
+Download hammersteam.so, library-inject.so, config.yaml, and ValveOFF now?"; then
+				install_valveoff || notify "ValveOFF Updater" "ValveOFF download failed."
+			fi
+		fi
+		unset VALVEOFF_SKIP_HAMMER || true
+		launch_steam "$@"
+	fi
+
+	action="downgrade"
+	if [ -n "$current" ] && [ "$current" -lt "$VALVEOFF_STEAM_VERSION" ] 2>/dev/null; then
+		action="upgrade"
+	fi
+	if ask "Steam Version is ${current:-unknown}.
+ValveOFF pin is ${VALVEOFF_STEAM_VERSION}.
+hammersteam.so will not be loaded.
+
+${action^} Steam to ${VALVEOFF_STEAM_VERSION} now?"; then
+		stop_steam || true
+		if run_pin; then
+			current="$(client_version)"
+		fi
+		if [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
+			install_valveoff || true
+			unset VALVEOFF_SKIP_HAMMER || true
+			launch_steam "$@"
+		fi
+	fi
+	export VALVEOFF_SKIP_HAMMER=1
+	unset LD_AUDIT || true
+	launch_steam "$@"
+}
+
+watch() {
+	local last="" pid
+	notify "ValveOFF Updater" "Watching Steam starts."
+	while true; do
+		pid="$(pgrep -n -x steam || true)"
+		if [ -n "$pid" ] && [ "$pid" != "$last" ]; then
+			last="$pid"
+			# Desktop guard already checked this launch.
+			if [ -f "$START_STAMP" ]; then
+				now="$(date +%s)"
+				then_="$(cat "$START_STAMP" 2>/dev/null || echo 0)"
+				if [ $((now - then_)) -lt 45 ]; then
+					sleep 5
+					continue
+				fi
+			fi
+			if online; then
+				refresh_self || true
+				reload_if_newer watch
+			fi
+			check_on_start
+		fi
+		if [ -z "$pid" ]; then
+			last=""
+		fi
+		sleep 4
+	done
+}
+
+install_client() {
+	local guard_path="$PREFIX/bin/valveoff-steam-guard"
+	local watch_path="$PREFIX/bin/valveoff-watch"
+	local updater_path="$PREFIX/bin/valveoff-updater"
+	mkdir -p "$PREFIX/bin" "$HOME/.local/share/applications" \
+		"$HOME/.local/share/icons/hicolor/256x256/apps" \
+		"$HOME/.config/autostart" "$HOME/.config/systemd/user" "$CACHE_DIR"
+
+	# Thin client: only the public URL is local. Pin and update logic stay in valveOFFupdate.sh.
+	cat > "$guard_path" << EOF
+#!/usr/bin/env bash
+set -euo pipefail
+URL="$VALVEOFF_PUBLIC_URL"
+CACHE="$CACHE_SH"
+mkdir -p "$CACHE_DIR"
+tmp="\$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
+if curl -fsSL --max-time 20 "\$URL" -o "\$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1\$' "\$tmp"; then
+	mv -f "\$tmp" "\$CACHE"
+	chmod +x "\$CACHE"
+else
+	rm -f "\$tmp"
+fi
+if [ ! -f "\$CACHE" ]; then
+	echo "ValveOFF update script is unavailable." >&2
+	exec /usr/bin/steam "\$@"
+fi
+exec bash "\$CACHE" guard "\$@"
+EOF
+
+	cat > "$watch_path" << EOF
+#!/usr/bin/env bash
+set -euo pipefail
+URL="$VALVEOFF_PUBLIC_URL"
+CACHE="$CACHE_SH"
+mkdir -p "$CACHE_DIR"
+tmp="\$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
+if curl -fsSL --max-time 20 "\$URL" -o "\$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1\$' "\$tmp"; then
+	mv -f "\$tmp" "\$CACHE"
+fi
+rm -f "\$tmp"
+[ -f "\$CACHE" ] || exit 0
+exec bash "\$CACHE" watch
+EOF
+
+	cat > "$updater_path" << EOF
+#!/usr/bin/env bash
+set -euo pipefail
+URL="$VALVEOFF_PUBLIC_URL"
+CACHE="$CACHE_SH"
+mkdir -p "$CACHE_DIR"
+tmp="\$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
+if curl -fsSL --max-time 20 "\$URL" -o "\$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1\$' "\$tmp"; then
+	mv -f "\$tmp" "\$CACHE"
+	chmod +x "\$CACHE"
+else
+	rm -f "\$tmp"
+fi
+[ -f "\$CACHE" ] || { echo "ValveOFF update script is unavailable." >&2; exit 1; }
+exec bash "\$CACHE" "\${1:-update}"
+EOF
+	chmod +x "$guard_path" "$watch_path" "$updater_path"
+
+	if [ -f "$CACHE_SH" ]; then
+		:
+	elif [ -f "$0" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$0"; then
+		cp -f "$0" "$CACHE_SH"
+	fi
+
+	cat > "$HOME/.local/share/applications/valveoff-updater.desktop" << EOF
+[Desktop Entry]
+Version=1.0
+Name=ValveOFF Updater
+Comment=Checks the Steam pin from the public valveOFFupdate.sh
+Exec=$updater_path
+Terminal=true
+Icon=valveoff-updater
+Type=Application
+Categories=Utility;
+EOF
+
+	cat > "$HOME/.config/autostart/valveoff-watch.desktop" << EOF
+[Desktop Entry]
+Type=Application
+Name=ValveOFF Updater
+Comment=Notify and check the ValveOFF pin when Steam starts
+Exec=$watch_path
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel
+EOF
+
+	cat > "$HOME/.config/systemd/user/valveoff-watch.service" << EOF
+[Unit]
+Description=ValveOFF Updater Steam start check
+After=graphical-session.target
+
+[Service]
+ExecStart=$watch_path
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+	systemctl --user daemon-reload >/dev/null 2>&1 || true
+	systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
+
+	python3 - "$guard_path" << 'PY'
+import sys
+from pathlib import Path
+guard = sys.argv[1]
+home = Path.home()
+candidates = [
+    home / ".local/share/applications/steam.desktop",
+    home / ".local/share/applications/com.valvesoftware.Steam.desktop",
+    Path("/usr/share/applications/steam.desktop"),
+    Path("/usr/share/applications/com.valvesoftware.Steam.desktop"),
+    Path("/var/lib/flatpak/exports/share/applications/com.valvesoftware.Steam.desktop"),
+    home / ".local/share/flatpak/exports/share/applications/com.valvesoftware.Steam.desktop",
+]
+user_desktop = home / ".local/share/applications/steam.desktop"
+source = next((path for path in candidates if path.is_file()), None)
+if source is None:
+    raise SystemExit(0)
+if source != user_desktop:
+    user_desktop.parent.mkdir(parents=True, exist_ok=True)
+    user_desktop.write_text(source.read_text(errors="ignore"))
+backup = Path(str(user_desktop) + ".valveoff-backup")
+if not backup.exists():
+    backup.write_text(user_desktop.read_text())
+out = []
+for line in user_desktop.read_text().splitlines():
+    if line.startswith("Exec=") and "valveoff-steam-guard" not in line and "steam" in line.lower():
+        kept = [p for p in line.split()[1:] if p.startswith("steam://") or p in ("%U", "%u")]
+        line = "Exec=" + guard + ((" " + " ".join(kept)) if kept else "")
+    out.append(line)
+user_desktop.write_text("\n".join(out) + "\n")
+print("hooked", user_desktop)
+PY
+
+	# SteamOS steam-jupiter re-exports LD_AUDIT. Honor the skip flag when present.
+	if [ -f /usr/bin/steam-jupiter ] && grep -q 'hammer-ld-audit' /usr/bin/steam-jupiter; then
+		if grep -q 'VALVEOFF_SKIP_HAMMER' /usr/bin/steam-jupiter; then
+			info "steam-jupiter already honors VALVEOFF_SKIP_HAMMER"
+		elif sudo -n true 2>/dev/null || sudo -v; then
+			sudo python3 - << 'PY'
+from pathlib import Path
+path = Path("/usr/bin/steam-jupiter")
+text = path.read_text()
+old = '''# >>> hammer-ld-audit >>>
+LD_AUDIT="/home/deck/.local/share/Hammer/library-inject.so:/home/deck/.local/share/Hammer/hammersteam.so"
+export LD_AUDIT="/home/deck/.local/share/Hammer/library-inject.so:/home/deck/.local/share/Hammer/hammersteam.so"
+# <<< hammer-ld-audit <<<'''
+new = '''# >>> hammer-ld-audit >>>
+if [ "${VALVEOFF_SKIP_HAMMER:-0}" = "1" ]; then
+  unset LD_AUDIT
+else
+  LD_AUDIT="$HOME/.local/share/Hammer/library-inject.so:$HOME/.local/share/Hammer/hammersteam.so"
+  export LD_AUDIT
+fi
+# <<< hammer-ld-audit <<<'''
+if old not in text:
+    raise SystemExit("steam-jupiter hammer block was not the expected text; left unchanged")
+path.write_text(text.replace(old, new, 1))
+print("patched", path)
+PY
+		else
+			info "sudo was not available. steam-jupiter still forces LD_AUDIT."
+		fi
+	fi
+
+	update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+	info "Installed thin ValveOFF client to $PREFIX"
+	info "Pin and updates come from $VALVEOFF_PUBLIC_URL"
+}
+
+uninstall_client() {
+	local desktop="$HOME/.local/share/applications/steam.desktop"
+	if [ -f "$desktop.valveoff-backup" ]; then
+		cp -a "$desktop.valveoff-backup" "$desktop"
+		rm -f "$desktop.valveoff-backup"
+	elif [ -f "$desktop" ]; then
+		sed -i "s|$PREFIX/bin/valveoff-steam-guard|/usr/bin/steam|g" "$desktop"
+	fi
+	systemctl --user disable --now valveoff-watch.service >/dev/null 2>&1 || true
+	rm -f "$HOME/.config/systemd/user/valveoff-watch.service"
+	rm -f "$HOME/.config/autostart/valveoff-watch.desktop"
+	rm -f "$HOME/.local/share/applications/valveoff-updater.desktop"
+	rm -rf "$PREFIX"
+	info "ValveOFF Updater client removed. ValveOFF files and steam.cfg were left in place."
+}
+
+usage() {
+	cat << EOF
+ValveOFF update script
+  pin target: $VALVEOFF_STEAM_VERSION
+  rev:        $VALVEOFF_UPDATE_REV
+  valveOFFupdate.sh              install thin client, pin if needed, download ValveOFF
+  valveOFFupdate.sh update       same as above, without reinstalling the thin client
+  valveOFFupdate.sh status
+  valveOFFupdate.sh pin
+  valveOFFupdate.sh install
+  valveOFFupdate.sh guard        Steam start check, then launch Steam
+  valveOFFupdate.sh watch        notify on every Steam start
+  valveOFFupdate.sh install-client
+  valveOFFupdate.sh uninstall-client
+EOF
+}
+
+main() {
+	local cmd="${1:-}"
+	case "$cmd" in
+		status) status ;;
+		pin) stop_steam; run_pin ;;
+		install) install_valveoff ;;
+		guard) shift; guard "$@" ;;
+		watch) watch ;;
+		notify-start) check_on_start ;;
+		install-client) install_client ;;
+		uninstall-client) uninstall_client ;;
+		update)
+			if online; then refresh_self || true; reload_if_newer update; fi
+			pin_if_needed
+			install_valveoff
+			notify "ValveOFF Updater" "ValveOFF is installed for Steam ${VALVEOFF_STEAM_VERSION}."
+			;;
+		"" )
+			install_client
+			if online; then refresh_self || true; fi
+			pin_if_needed
+			install_valveoff
+			notify "ValveOFF Updater" "ValveOFF Updater is installed. Pin ${VALVEOFF_STEAM_VERSION}."
+			;;
+		-h|--help|help) usage ;;
+		*) usage; exit 1 ;;
+	esac
+}
+
+main "$@"
