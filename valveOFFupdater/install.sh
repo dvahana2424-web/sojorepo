@@ -70,13 +70,47 @@ fetch_script() {
 	die "Could not download $PUBLIC_URL"
 }
 
+gamemode_unlock_installed() {
+	if [ -f /etc/os-release ] && grep -q '^ID=steamos$' /etc/os-release; then
+		grep -q '# >>> hammer-ld-audit >>>' /usr/bin/steam-jupiter 2>/dev/null
+		return
+	fi
+	if [ -f /usr/local/bin/steam ] \
+		&& grep -q '# >>> valveoff-bazzite-wrapper >>>' /usr/local/bin/steam 2>/dev/null; then
+		return 0
+	fi
+	return 1
+}
+
+updater_client_installed() {
+	[ -x "$HOME/.local/share/ValveOFF-Updater/bin/valveoff-watch" ]
+}
+
 install_icon
 fetch_script
 chmod +x "$CACHE_SH"
-bash "$CACHE_SH" install-client
+if ! bash "$CACHE_SH" install-client; then
+	if updater_client_installed; then
+		info "Updater client is installed. Continuing even if Game Mode unlock failed."
+	else
+		die "ValveOFF Updater client install failed."
+	fi
+fi
 info "ValveOFF Updater client and watch service installed."
 info "Checking the Steam pin, client files, and downloading hammersteam.so, library-inject.so, and config.yaml."
 info "Download progress, size, and speed are printed below."
-bash "$CACHE_SH" update
+if ! bash "$CACHE_SH" update; then
+	if updater_client_installed; then
+		info "Updater client is installed. Continuing even if Game Mode unlock failed."
+	else
+		die "ValveOFF update failed."
+	fi
+fi
+if gamemode_unlock_installed; then
+	info "Game Mode unlock is installed."
+else
+	info "Game Mode unlock was skipped or is missing. Desktop Mode still works."
+	info "LD_AUDIT will not load in Game Mode until Game Mode unlock is installed with sudo."
+fi
 info "Steam start checks read the pin from $PUBLIC_URL"
 info "Uninstall with: bash uninstall-valveoff-updater.sh"

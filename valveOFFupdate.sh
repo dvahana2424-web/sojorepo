@@ -959,10 +959,17 @@ exec /usr/bin/steam "\$@"
 EOF
 	chmod 0755 "$tmp"
 	if [ -f "$BAZZITE_STEAM_WRAPPER" ] && ! grep -q "$BAZZITE_MARKER" "$BAZZITE_STEAM_WRAPPER" 2>/dev/null; then
-		run_root cp -a "$BAZZITE_STEAM_WRAPPER" "$BAZZITE_STEAM_BAK"
+		if ! run_root cp -a "$BAZZITE_STEAM_WRAPPER" "$BAZZITE_STEAM_BAK"; then
+			info "Bazzite Game Mode unlock skipped. sudo was missing or the password was wrong. Desktop Mode still works."
+			rm -f "$tmp"
+			return 0
+		fi
 	fi
-	run_root mkdir -p /usr/local/bin
-	run_root install -m 0755 "$tmp" "$BAZZITE_STEAM_WRAPPER"
+	if ! run_root mkdir -p /usr/local/bin || ! run_root install -m 0755 "$tmp" "$BAZZITE_STEAM_WRAPPER"; then
+		info "Bazzite Game Mode unlock skipped. sudo was missing or the password was wrong. Desktop Mode still works."
+		rm -f "$tmp"
+		return 0
+	fi
 	rm -f "$tmp"
 	info "Bazzite Game Mode wrapper installed: $BAZZITE_STEAM_WRAPPER"
 }
@@ -1125,7 +1132,8 @@ EOF
 	if run_root bash "$helper"; then
 		info "SteamOS Game Mode unlock restored"
 	else
-		notify "ValveOFF Updater" "Could not restore Game Mode LD_AUDIT. Unlock sudo and run the updater again."
+		info "SteamOS Game Mode unlock skipped. sudo was missing or the password was wrong. Desktop Mode still works."
+		notify "ValveOFF Updater" "Game Mode unlock skipped. Desktop Mode still works. LD_AUDIT will not load in Game Mode."
 	fi
 	rm -f "$tmp" "$helper"
 }
