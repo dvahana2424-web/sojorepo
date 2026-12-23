@@ -7,10 +7,10 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.2"
+VALVEOFF_UPDATE_REV="2026.12.23.4"
 VALVEOFF_STEAM_BRANCH="Stable Client"
-VALVEOFF_STEAM_VERSION="1797451042"
-VALVEOFF_STEAMTRACKING_SHA="2c67e52d882b5795aa2bd54b05a9cd7a99a1680f"
+VALVEOFF_STEAM_VERSION="1797911173"
+VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
 VALVEOFF_BOOTSTRAP_URL="https://raw.githubusercontent.com/dvahana2424-web/hammerdeckydowngrade/steamrt64-1797451042/bootstrap"
 VALVEOFF_PUBLIC_URL="https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/valveOFFupdate.sh"
 
