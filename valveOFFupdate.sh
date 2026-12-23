@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.6"
+VALVEOFF_UPDATE_REV="2026.12.23.7"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -163,14 +163,93 @@ file_md5() {
 	md5sum "$path" | awk '{print $1}'
 }
 
-client_files_ok() {
-	local root steamclient steam_bin
+steamrt64_launcher_ok() {
+	local root
 	root="$(steam_root)"
+	[ -x "$root/steam.sh" ] || return 1
+	grep -q 'Starting SteamRT3 Steam' "$root/steam.sh" 2>/dev/null
+}
+
+running_steam_exe() {
+	local pid exe
+	pid="$(pgrep -n -x steam || true)"
+	[ -n "$pid" ] || return 1
+	exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+	[ -n "$exe" ] || return 1
+	printf '%s\n' "$exe"
+}
+
+running_steam_version() {
+	local pid ver
+	for pid in $(pgrep -x steamwebhelper || true) $(pgrep -x steam || true); do
+		[ -r "/proc/$pid/cmdline" ] || continue
+		ver="$(tr '\0' ' ' < "/proc/$pid/cmdline" | grep -oE 'buildid=[0-9]+' | head -1 | cut -d= -f2)"
+		if [ -n "$ver" ]; then
+			printf '%s\n' "$ver"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ubuntu12_client_version() {
+	local root file
+	root="$(steam_root)"
+	for file in \
+		"$root/package/steam_client_steamdeck_stable_ubuntu12.manifest" \
+		"$root/package/steam_client_steamdeck_stable_ubuntu12" \
+		"$root/package/steam_client_ubuntu12.manifest"
+	do
+		if [ -f "$file" ]; then
+			grep -m1 '"version"' "$file" | awk -F'"' '{print $4}'
+			return 0
+		fi
+	done
+	echo ""
+}
+
+client_files_ok() {
+	local root steamclient steam_bin exe
+	root="$(steam_root)"
+	steamrt64_launcher_ok || return 1
 	steamclient="$root/steamrt64/steamclient.so"
 	steam_bin="$root/steamrt64/steam"
 	[ "$(file_md5 "$steamclient" || true)" = "$VALVEOFF_STEAMCLIENT_MD5" ] || return 1
 	[ "$(file_md5 "$steam_bin" || true)" = "$VALVEOFF_STEAM_BIN_MD5" ] || return 1
+	if steam_running; then
+		exe="$(running_steam_exe || true)"
+		case "$exe" in
+			*/steamrt64/steam) ;;
+			*) return 1 ;;
+		esac
+	fi
 	return 0
+}
+
+restore_steamrt64_launcher() {
+	local root cache zip
+	root="$(steam_root)"
+	if steamrt64_launcher_ok; then
+		return 0
+	fi
+	cache="$CACHE_DIR/steam_client_steamdeck_stable_steamrt64-$VALVEOFF_STEAM_VERSION"
+	zip=""
+	if [ -d "$cache" ]; then
+		zip="$(find "$cache" -maxdepth 1 -type f -name 'steam_steamrt64.zip.*' ! -name '*.vz.*' | head -1)"
+	fi
+	if [ -z "$zip" ]; then
+		zip="$(find "$CACHE_DIR" -maxdepth 2 -type f -name 'steam_steamrt64.zip.*' ! -name '*.vz.*' | head -1)"
+	fi
+	[ -n "$zip" ] || return 1
+	python3 - "$zip" "$root/steam.sh" << 'PY'
+import sys, zipfile
+from pathlib import Path
+archive, dest = sys.argv[1], Path(sys.argv[2])
+with zipfile.ZipFile(archive) as zf:
+    dest.write_bytes(zf.read("steam.sh"))
+PY
+	chmod +x "$root/steam.sh"
+	steamrt64_launcher_ok
 }
 
 payload_files_ok() {
@@ -282,17 +361,50 @@ steam_roots() {
 }
 
 client_version() {
-	local root file
+	local root file ver exe
+	# The live process is the source of truth. After a SteamOS bootstrap
+	# repair, steam.sh can fall back to ubuntu12_32 while leftover steamrt64
+	# manifests and hashes still look like the pin.
+	if steam_running; then
+		ver="$(running_steam_version || true)"
+		exe="$(running_steam_exe || true)"
+		case "$exe" in
+			*/ubuntu12_32/steam)
+				if [ -n "$ver" ]; then
+					printf '%s\n' "$ver"
+					return 0
+				fi
+				ubuntu12_client_version
+				return 0
+				;;
+			*/steamrt64/steam)
+				if [ -n "$ver" ]; then
+					printf '%s\n' "$ver"
+					return 0
+				fi
+				;;
+		esac
+	fi
+	if ! steamrt64_launcher_ok; then
+		ver="$(ubuntu12_client_version)"
+		if [ -n "$ver" ]; then
+			printf '%s\n' "$ver"
+			return 0
+		fi
+		echo "ubuntu12"
+		return 0
+	fi
 	while IFS= read -r root; do
 		for file in \
 			"$root/package/steam_client_steamdeck_stable_steamrt64.manifest" \
 			"$root/package/steam_client_steamdeck_stable_steamrt64" \
 			"$root/package/steam_client_steamrt64.manifest" \
-			"$root/package/steam_client_steamrt64" \
-			"$root/package/steam_client_ubuntu12.manifest"
+			"$root/package/steam_client_steamrt64"
 		do
 			if [ -f "$file" ]; then
-				grep -m1 '"version"' "$file" | awk -F'"' '{print $4}'
+				ver="$(grep -m1 '"version"' "$file" | awk -F'"' '{print $4}')"
+				[ "$ver" = "1" ] && continue
+				printf '%s\n' "$ver"
 				return 0
 			fi
 		done
@@ -460,11 +572,45 @@ def file_md5(path: Path) -> str:
     return digest.hexdigest()
 
 
+def steamrt64_launcher_ok() -> bool:
+    steam_sh = STEAM_DIR / "steam.sh"
+    if not steam_sh.is_file():
+        return False
+    return "Starting SteamRT3 Steam" in steam_sh.read_text(errors="ignore")
+
+
+def restore_steamrt64_launcher() -> None:
+    if steamrt64_launcher_ok():
+        return
+    candidates = []
+    if CACHE.is_dir():
+        candidates.extend(sorted(CACHE.glob("steam_steamrt64.zip.*")))
+    parent = CACHE.parent
+    if parent.is_dir():
+        candidates.extend(sorted(parent.glob("*/steam_steamrt64.zip.*")))
+    for archive in candidates:
+        if ".vz." in archive.name:
+            continue
+        try:
+            import zipfile
+            with zipfile.ZipFile(archive) as zf:
+                data = zf.read("steam.sh")
+        except Exception:
+            continue
+        dest = STEAM_DIR / "steam.sh"
+        dest.write_bytes(data)
+        dest.chmod(0o755)
+        log(f"Restored SteamRT3 steam.sh from {archive.name}")
+        return
+    log("SteamRT3 steam.sh is missing and no cached steam_steamrt64.zip was found")
+
+
 def client_files_ok() -> bool:
     steamclient = STEAM_DIR / "steamrt64" / "steamclient.so"
     steam_bin = STEAM_DIR / "steamrt64" / "steam"
     return (
-        file_md5(steamclient) == STEAMCLIENT_MD5
+        steamrt64_launcher_ok()
+        and file_md5(steamclient) == STEAMCLIENT_MD5
         and file_md5(steam_bin) == STEAM_BIN_MD5
     )
 
@@ -498,6 +644,21 @@ def manifest_names() -> list[str]:
 
 
 def read_version() -> str:
+    if not steamrt64_launcher_ok():
+        for name in (
+            "steam_client_steamdeck_stable_ubuntu12",
+            "steam_client_ubuntu12",
+        ):
+            for path in (
+                STEAM_DIR / "package" / f"{name}.manifest",
+                STEAM_DIR / "package" / name,
+            ):
+                if not path.is_file():
+                    continue
+                match = re.search(r'"version"\s*"(\d+)"', path.read_text(errors="ignore"))
+                if match:
+                    return match.group(1)
+        return "ubuntu12"
     for name in manifest_names():
         manifest = STEAM_DIR / "package" / f"{name}.manifest"
         if not manifest.is_file():
@@ -505,7 +666,7 @@ def read_version() -> str:
         if not manifest.is_file():
             continue
         match = re.search(r'"version"\s*"(\d+)"', manifest.read_text(errors="ignore"))
-        if match:
+        if match and match.group(1) != "1":
             return match.group(1)
     return ""
 
@@ -763,6 +924,9 @@ def tail_bootstrap(stop: threading.Event) -> None:
 
 def apply() -> None:
     require_steamrt64()
+    restore_steamrt64_launcher()
+    if not steamrt64_launcher_ok():
+        die("steam.sh is not the SteamRT3 launcher. Pin cannot start steamrt64.")
     pkg = STEAM_DIR / "package"
     pkg.mkdir(parents=True, exist_ok=True)
     backup = STEAM_DIR / f"package.valveoff-backup-{int(time.time())}"
@@ -867,6 +1031,7 @@ def main() -> int:
     if current == TARGET and not client_files_ok():
         progress(1, "Manifest matches the pin, but Steam client files are wrong. Reinstalling the same pin.")
     stage()
+    restore_steamrt64_launcher()
     apply()
     return 0
 
@@ -913,7 +1078,30 @@ run_pin() {
 	set -e
 	progress_end
 	[ "$rc" -eq 0 ] || return "$rc"
+	restore_steamrt64_launcher || true
 	client_files_ok || die "Steam client files still do not match pin $VALVEOFF_STEAM_VERSION."
+}
+
+client_matches_pin() {
+	local current
+	current="$(client_version)"
+	[ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok
+}
+
+auto_pin_client() {
+	local current
+	restore_steamrt64_launcher || true
+	current="$(client_version)"
+	if client_matches_pin; then
+		info "Steam client already matches pin $VALVEOFF_STEAM_VERSION."
+		return 0
+	fi
+	info "Steam client is ${current:-unknown}. Restoring pin $VALVEOFF_STEAM_VERSION automatically."
+	notify "ValveOFF Updater" "Steam ${current:-unknown} does not match pin ${VALVEOFF_STEAM_VERSION}. Restoring the pin."
+	stop_steam || true
+	run_pin 1
+	restore_steamrt64_launcher || true
+	client_matches_pin
 }
 
 install_payload_files() {
@@ -1315,14 +1503,14 @@ reload_if_newer() {
 }
 
 pin_if_needed() {
-	local current action
+	local current
 	current="$(client_version)"
 	require_deck_client
 	info "Host: $(host_kind)"
 	info "Steam Beta Branch: $VALVEOFF_STEAM_BRANCH"
 	info "Steam Version: ${current:-unknown}"
 	info "ValveOFF pin from valveOFFupdate.sh: $VALVEOFF_STEAM_VERSION"
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
+	if client_matches_pin; then
 		if steam_running; then
 			info "Steam client files already match pin $VALVEOFF_STEAM_VERSION."
 			return 0
@@ -1330,28 +1518,7 @@ pin_if_needed() {
 		run_pin
 		return 0
 	fi
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && ! client_files_ok; then
-		info "Steam manifest says $VALVEOFF_STEAM_VERSION, but the client files are not that build. Reinstalling the same pin."
-		stop_steam
-		run_pin 1
-		client_files_ok || die "Self-heal failed. Steam client files still do not match pin $VALVEOFF_STEAM_VERSION."
-		return 0
-	fi
-	action="downgrade"
-	if [ -n "$current" ] && [ "$current" -lt "$VALVEOFF_STEAM_VERSION" ] 2>/dev/null; then
-		action="upgrade"
-	fi
-	if ! ask "Steam client is ${current:-unknown}.
-ValveOFF needs Steam Version ${VALVEOFF_STEAM_VERSION} (${VALVEOFF_STEAM_BRANCH}).
-
-${action^} the Steam client to ${VALVEOFF_STEAM_VERSION} now?
-steam.cfg will be removed before the ${action}, then written again."; then
-		die "Client was not changed. hammersteam.so stays unloaded until the client is ${VALVEOFF_STEAM_VERSION}."
-	fi
-	stop_steam
-	run_pin 1
-	current="$(client_version)"
-	[ "$current" = "$VALVEOFF_STEAM_VERSION" ] || die "Pin failed. Client is ${current:-unknown}."
+	auto_pin_client || die "Pin failed. Client is $(client_version)."
 }
 
 status() {
@@ -1362,12 +1529,17 @@ status() {
 	echo "Steam Version: ${current:-unknown}"
 	echo "ValveOFF pin: $VALVEOFF_STEAM_VERSION"
 	echo "ValveOFF update rev: $VALVEOFF_UPDATE_REV"
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
+	if client_matches_pin; then
 		echo "ClientCompatCheck: compatible"
 	elif [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
-		echo "ClientCompatCheck: manifest matches pin, but Steam client files are not the pinned build"
+		echo "ClientCompatCheck: manifest matches pin, but Steam client files or steam.sh are not the pinned steamrt64 build"
 	else
 		echo "ClientCompatCheck: incompatible — hammersteam.so stays unloaded"
+	fi
+	if steamrt64_launcher_ok; then
+		echo "SteamLauncher: SteamRT3 steam.sh"
+	else
+		echo "SteamLauncher: ubuntu12 steam.sh fallback"
 	fi
 	if payload_files_ok; then
 		echo "PayloadCheck: hammersteam.so, library-inject.so, and config.yaml match sojorepo"
@@ -1408,29 +1580,26 @@ check_on_start() {
 	else
 		notify "ValveOFF Updater" "Offline. Using cached pin ${VALVEOFF_STEAM_VERSION}. Steam ${current:-unknown}."
 	fi
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
+	if client_matches_pin; then
 		notify "ValveOFF Updater" "Steam ${current} matches pin ${VALVEOFF_STEAM_VERSION}."
+	elif ! steamrt64_launcher_ok; then
+		notify "ValveOFF Updater" "Steam is on the ubuntu12 fallback ${current:-unknown}. Restoring steamrt64 pin ${VALVEOFF_STEAM_VERSION}."
 	elif [ "$current" = "$VALVEOFF_STEAM_VERSION" ]; then
 		notify "ValveOFF Updater" "Steam manifest is ${current}, but the client files are not the pinned build."
 	else
-		notify "ValveOFF Updater" "Steam ${current:-unknown} does not match pin ${VALVEOFF_STEAM_VERSION}. hammersteam.so will stay unloaded."
+		notify "ValveOFF Updater" "Steam ${current:-unknown} does not match pin ${VALVEOFF_STEAM_VERSION}. Restoring the pin."
 	fi
 }
 
 guard() {
-	local current action
 	check_on_start
 	reload_if_newer guard "$@"
 	ensure_updater_client
 	ensure_unlocks
-	current="$(client_version)"
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && ! client_files_ok; then
-		notify "ValveOFF Updater" "Steam client files do not match pin ${VALVEOFF_STEAM_VERSION}. Reinstalling the same pin."
-		stop_steam || true
-		run_pin 1 || notify "ValveOFF Updater" "Steam self-heal failed."
-		current="$(client_version)"
+	if ! client_matches_pin; then
+		auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
 	fi
-	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
+	if client_matches_pin; then
 		if online && payload_needs_update; then
 			notify "ValveOFF Updater" "ValveOFF payload is missing, corrupt, or out of date."
 			ensure_payload || notify "ValveOFF Updater" "ValveOFF download failed."
@@ -1438,27 +1607,7 @@ guard() {
 		unset VALVEOFF_SKIP_HAMMER || true
 		schedule_hammer_check
 		launch_steam "$@"
-	fi
-
-	action="downgrade"
-	if [ -n "$current" ] && [ "$current" -lt "$VALVEOFF_STEAM_VERSION" ] 2>/dev/null; then
-		action="upgrade"
-	fi
-	if ask "Steam Version is ${current:-unknown}.
-ValveOFF pin is ${VALVEOFF_STEAM_VERSION}.
-hammersteam.so will not be loaded.
-
-${action^} Steam to ${VALVEOFF_STEAM_VERSION} now?"; then
-		stop_steam || true
-		if run_pin 1; then
-			current="$(client_version)"
-		fi
-		if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
-			install_valveoff || true
-			unset VALVEOFF_SKIP_HAMMER || true
-			schedule_hammer_check
-			launch_steam "$@"
-		fi
+		return 0
 	fi
 	export VALVEOFF_SKIP_HAMMER=1
 	unset LD_AUDIT || true
@@ -1470,6 +1619,9 @@ watch() {
 	notify "ValveOFF Updater" "Watching Steam starts."
 	ensure_updater_client
 	ensure_unlocks
+	if ! client_matches_pin; then
+		auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
+	fi
 	while true; do
 		pid="$(pgrep -n -x steam || true)"
 		ticks=$((ticks + 1))
@@ -1477,8 +1629,14 @@ watch() {
 		if [ $((ticks % 8)) -eq 0 ]; then
 			ensure_updater_client
 			ensure_unlocks
-			if ! client_files_ok && [ "$(client_version)" = "$VALVEOFF_STEAM_VERSION" ]; then
-				notify "ValveOFF Updater" "Steam client files do not match the pin. Self-heal will run on the next updater start."
+			if ! client_matches_pin; then
+				now="$(date +%s)"
+				last_pin=0
+				[ -f "$CACHE_DIR/pin-retry" ] && last_pin="$(cat "$CACHE_DIR/pin-retry" 2>/dev/null || echo 0)"
+				if [ $((now - last_pin)) -ge 60 ]; then
+					printf '%s\n' "$now" > "$CACHE_DIR/pin-retry"
+					auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
+				fi
 			fi
 		fi
 		if ! payload_files_ok; then
@@ -1501,6 +1659,9 @@ watch() {
 				now="$(date +%s)"
 				then_="$(cat "$START_STAMP" 2>/dev/null || echo 0)"
 				if [ $((now - then_)) -lt 45 ]; then
+					if ! client_matches_pin; then
+						auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
+					fi
 					check_hammer_load || true
 					sleep 5
 					continue
@@ -1511,6 +1672,9 @@ watch() {
 				reload_if_newer watch
 			fi
 			check_on_start
+			if ! client_matches_pin; then
+				auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
+			fi
 			check_hammer_load || true
 		fi
 		if [ -z "$pid" ]; then
