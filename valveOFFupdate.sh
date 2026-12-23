@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.10"
+VALVEOFF_UPDATE_REV="2026.12.23.11"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -19,6 +19,7 @@ VALVEOFF_CONFIG_MD5="fcb3d04387679f59bcdf10074f995300"
 VALVEOFF_BOOTSTRAP_URL="https://raw.githubusercontent.com/dvahana2424-web/hammerdeckydowngrade/steamrt64-1797451042/bootstrap"
 VALVEOFF_PAYLOAD_BASE="https://raw.githubusercontent.com/dvahana2424-web/hammerdeckydowngrade/steamrt64-1797451042"
 VALVEOFF_PUBLIC_URL="https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/valveOFFupdate.sh"
+VALVEOFF_ICON_URL="https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/valveOFFupdater/icons/valveoff-updater.png"
 
 set -euo pipefail
 
@@ -261,12 +262,50 @@ payload_files_ok() {
 	return 0
 }
 
+install_icon() {
+	local dest256="$ICON"
+	local dest48="$HOME/.local/share/icons/hicolor/48x48/apps/valveoff-updater.png"
+	local bundled=""
+	mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps" \
+		"$HOME/.local/share/icons/hicolor/48x48/apps" \
+		"$PREFIX"
+	for bundled in \
+		"$PREFIX/valveoff-updater.png" \
+		"$CACHE_DIR/valveoff-updater.png"
+	do
+		if [ -f "$bundled" ] && [ -s "$bundled" ]; then
+			break
+		fi
+		bundled=""
+	done
+	if [ -n "$bundled" ]; then
+		cp -f "$bundled" "$dest256"
+	elif [ -f "$dest256" ] && [ -s "$dest256" ]; then
+		:
+	elif curl -fsSL --max-time 20 "$VALVEOFF_ICON_URL" -o "$dest256" && [ -s "$dest256" ]; then
+		:
+	else
+		rm -f "$dest256"
+		return 0
+	fi
+	cp -f "$dest256" "$dest48"
+	cp -f "$dest256" "$PREFIX/valveoff-updater.png"
+	cp -f "$dest256" "$CACHE_DIR/valveoff-updater.png"
+}
+
 notify() {
 	local title="$1"
 	local body="$2"
+	local icon="$ICON"
 	log "notify: $title — $body"
+	if [ ! -f "$icon" ]; then
+		install_icon || true
+	fi
+	if [ ! -f "$icon" ]; then
+		icon="valveoff-updater"
+	fi
 	if command -v notify-send >/dev/null 2>&1; then
-		notify-send --app-name="ValveOFF Updater" --icon="${ICON}" "$title" "$body" >/dev/null 2>&1 && return 0
+		notify-send --app-name="ValveOFF Updater" --icon="${icon}" "$title" "$body" >/dev/null 2>&1 && return 0
 	fi
 	if have_display && command -v kdialog >/dev/null 2>&1; then
 		kdialog --title "$title" --passivepopup "$body" 8 >/dev/null 2>&1 && return 0
@@ -1369,6 +1408,7 @@ updater_client_ok() {
 }
 
 ensure_updater_client() {
+	install_icon || true
 	if updater_client_ok; then
 		systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
 		return 0
@@ -1973,7 +2013,9 @@ install_client() {
 	local updater_path="$PREFIX/bin/valveoff-updater"
 	mkdir -p "$PREFIX/bin" "$HOME/.local/share/applications" \
 		"$HOME/.local/share/icons/hicolor/256x256/apps" \
+		"$HOME/.local/share/icons/hicolor/48x48/apps" \
 		"$HOME/.config/autostart" "$HOME/.config/systemd/user" "$CACHE_DIR"
+	install_icon || true
 
 	# Thin client: only the public URL is local. Pin and update logic stay in valveOFFupdate.sh.
 	cat > "$guard_path" << EOF
