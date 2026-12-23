@@ -73,6 +73,10 @@ fetch_script() {
 
 gamemode_unlock_installed() {
 	if [ -f /etc/os-release ] && grep -q '^ID=steamos$' /etc/os-release; then
+		if [ -x "$HOME/devkit-game/devkit-steam" ] \
+			&& grep -q '# >>> valveoff-steamos-gamemode >>>' "$HOME/devkit-game/devkit-steam" 2>/dev/null; then
+			return 0
+		fi
 		grep -q '# >>> hammer-ld-audit >>>' /usr/bin/steam-jupiter 2>/dev/null
 		return
 	fi

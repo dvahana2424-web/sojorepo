@@ -74,6 +74,12 @@ if [ -f /usr/local/bin/steam ] && grep -q 'valveoff-bazzite-wrapper' /usr/local/
 	fi
 	info "Removed Bazzite Game Mode wrapper."
 fi
+if [ -x "$HOME/devkit-game/devkit-steam" ] \
+	&& grep -q '# >>> valveoff-steamos-gamemode >>>' "$HOME/devkit-game/devkit-steam" 2>/dev/null; then
+	rm -f "$HOME/devkit-game/devkit-steam"
+	rmdir "$HOME/devkit-game" 2>/dev/null || true
+	info "Removed SteamOS Game Mode user wrapper."
+fi
 rm -rf "$PREFIX"
 rm -f "$HOME/.local/share/icons/hicolor/256x256/apps/valveoff-updater.png"
 rm -f "$HOME/.local/share/icons/hicolor/48x48/apps/valveoff-updater.png"

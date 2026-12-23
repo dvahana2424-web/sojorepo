@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.7"
+VALVEOFF_UPDATE_REV="2026.12.23.8"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -474,8 +474,9 @@ launch_steam() {
 		if [ "$kind" = "steamos" ] && [ -x /usr/lib/steam/steam ]; then
 			exec /usr/lib/steam/steam -steamdeck -pipewire "$@"
 		fi
-	elif [ "$kind" != "steamos" ]; then
-		# Bazzite has no steam-jupiter. Load Hammer only when the pin matches.
+	else
+		# Desktop Mode must load Hammer even when a SteamOS update wiped the
+		# steam-jupiter Game Mode unlock. Set LD_AUDIT here on every host.
 		if [ -f "$HOME/.local/share/Hammer/library-inject.so" ] && [ -f "$HOME/.local/share/Hammer/hammersteam.so" ]; then
 			export LD_AUDIT="$HOME/.local/share/Hammer/library-inject.so:$HOME/.local/share/Hammer/hammersteam.so"
 		fi
@@ -1333,17 +1334,60 @@ for extra in (
 PY
 }
 
+STEAMOS_GAMEMODE_WRAPPER="$HOME/devkit-game/devkit-steam"
+
+steamos_user_gamemode_ok() {
+	[ -x "$STEAMOS_GAMEMODE_WRAPPER" ] || return 1
+	grep -q '# >>> valveoff-steamos-gamemode >>>' "$STEAMOS_GAMEMODE_WRAPPER" 2>/dev/null
+}
+
+steamos_jupiter_gamemode_ok() {
+	[ -f /usr/bin/steam-jupiter ] || return 1
+	grep -q '# >>> hammer-ld-audit >>>' /usr/bin/steam-jupiter 2>/dev/null
+}
+
 steamos_gamemode_ok() {
 	[ "$(host_kind)" = "steamos" ] || return 0
-	[ -f /usr/bin/steam-jupiter ] || return 0
-	grep -q '# >>> hammer-ld-audit >>>' /usr/bin/steam-jupiter 2>/dev/null
+	steamos_user_gamemode_ok && return 0
+	steamos_jupiter_gamemode_ok
+}
+
+steamos_user_gamemode_install() {
+	local guard_path="$PREFIX/bin/valveoff-steam-guard"
+	[ "$(host_kind)" = "steamos" ] || return 0
+	[ -x "$guard_path" ] || return 0
+	if [ -e "$STEAMOS_GAMEMODE_WRAPPER" ] && ! steamos_user_gamemode_ok; then
+		info "SteamOS Game Mode user wrapper skipped. $STEAMOS_GAMEMODE_WRAPPER already exists."
+		return 0
+	fi
+	mkdir -p "$HOME/devkit-game"
+	cat > "$STEAMOS_GAMEMODE_WRAPPER" << EOF
+#!/usr/bin/env bash
+# >>> valveoff-steamos-gamemode >>>
+# SteamOS Game Mode starts this file before steam-jupiter.
+# The desktop guard still decides whether hammersteam.so loads.
+set -euo pipefail
+GUARD="$guard_path"
+if [ -x "\$GUARD" ]; then
+	exec "\$GUARD" "\$@"
+fi
+exec /usr/bin/steam-jupiter "\$@"
+EOF
+	chmod +x "$STEAMOS_GAMEMODE_WRAPPER"
+}
+
+steamos_user_gamemode_uninstall() {
+	if steamos_user_gamemode_ok; then
+		rm -f "$STEAMOS_GAMEMODE_WRAPPER"
+		rmdir "$HOME/devkit-game" 2>/dev/null || true
+	fi
 }
 
 steamos_gamemode_install() {
 	local tmp helper
 	[ "$(host_kind)" = "steamos" ] || return 0
 	[ -f /usr/bin/steam-jupiter ] || return 0
-	if steamos_gamemode_ok; then
+	if steamos_jupiter_gamemode_ok; then
 		info "SteamOS Game Mode unlock already in place"
 		return 0
 	fi
@@ -1392,6 +1436,8 @@ EOF
 	chmod 0755 "$helper"
 	if run_root bash "$helper"; then
 		info "SteamOS Game Mode unlock restored"
+	elif steamos_user_gamemode_ok; then
+		info "SteamOS steam-jupiter unlock skipped. Game Mode still uses the user wrapper."
 	else
 		info "SteamOS Game Mode unlock skipped. sudo was missing or the password was wrong. Desktop Mode still works."
 		notify "ValveOFF Updater" "Game Mode unlock skipped. Desktop Mode still works. LD_AUDIT will not load in Game Mode."
@@ -1404,15 +1450,18 @@ ensure_unlocks() {
 	if [ -x "$PREFIX/bin/valveoff-watch" ]; then
 		systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
 	fi
-	if [ "$(host_kind)" = "steamos" ] && ! steamos_gamemode_ok; then
-		local stamp="$CACHE_DIR/gamemode-restore-attempt"
-		local now then_
-		now="$(date +%s)"
-		then_=0
-		[ -f "$stamp" ] && then_="$(cat "$stamp" 2>/dev/null || echo 0)"
-		if [ $((now - then_)) -ge 1800 ]; then
-			printf '%s\n' "$now" > "$stamp"
-			steamos_gamemode_install || true
+	if [ "$(host_kind)" = "steamos" ]; then
+		steamos_user_gamemode_install || true
+		if ! steamos_user_gamemode_ok && ! steamos_jupiter_gamemode_ok; then
+			local stamp="$CACHE_DIR/gamemode-restore-attempt"
+			local now then_
+			now="$(date +%s)"
+			then_=0
+			[ -f "$stamp" ] && then_="$(cat "$stamp" 2>/dev/null || echo 0)"
+			if [ $((now - then_)) -ge 1800 ]; then
+				printf '%s\n' "$now" > "$stamp"
+				steamos_gamemode_install || true
+			fi
 		fi
 	else
 		steamos_gamemode_install || true
@@ -1547,7 +1596,9 @@ status() {
 		echo "PayloadCheck: missing or hash mismatch"
 	fi
 	if [ "$(host_kind)" = "steamos" ]; then
-		if steamos_gamemode_ok; then
+		if steamos_user_gamemode_ok; then
+			echo "GameModeUnlock: SteamOS Game Mode starts valveoff-steam-guard"
+		elif steamos_jupiter_gamemode_ok; then
 			echo "GameModeUnlock: steam-jupiter LD_AUDIT present"
 		else
 			echo "GameModeUnlock: steam-jupiter LD_AUDIT missing"
@@ -1601,7 +1652,9 @@ guard() {
 	fi
 	if client_matches_pin; then
 		if online && payload_needs_update; then
-			notify "ValveOFF Updater" "ValveOFF payload is missing, corrupt, or out of date."
+			if ! payload_files_ok; then
+				notify "ValveOFF Updater" "ValveOFF payload is missing, corrupt, or out of date."
+			fi
 			ensure_payload || notify "ValveOFF Updater" "ValveOFF download failed."
 		fi
 		unset VALVEOFF_SKIP_HAMMER || true
@@ -1883,6 +1936,7 @@ uninstall_client() {
 	rm -f "$HOME/.config/autostart/valveoff-watch.desktop"
 	rm -f "$HOME/.local/share/applications/valveoff-updater.desktop"
 	bazzite_gamemode_uninstall
+	steamos_user_gamemode_uninstall
 	rm -rf "$PREFIX"
 	info "ValveOFF Updater client removed. ValveOFF files and steam.cfg were left in place."
 }
