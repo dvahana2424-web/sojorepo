@@ -49,23 +49,57 @@ install_icon() {
 	cp -f "$dest256" "$dest48"
 }
 
+script_rev() {
+	grep -m1 '^VALVEOFF_UPDATE_REV=' "$1" 2>/dev/null | sed 's/^VALVEOFF_UPDATE_REV="//;s/"$//'
+}
+
+rev_newer() {
+	local left="$1" right="$2" l1 l2 l3 l4 r1 r2 r3 r4
+	[ -n "$left" ] || return 1
+	[ -n "$right" ] || return 0
+	[ "$left" = "$right" ] && return 1
+	IFS=. read -r l1 l2 l3 l4 _ <<< "$left"
+	IFS=. read -r r1 r2 r3 r4 _ <<< "$right"
+	l1="${l1:-0}"; l2="${l2:-0}"; l3="${l3:-0}"; l4="${l4:-0}"
+	r1="${r1:-0}"; r2="${r2:-0}"; r3="${r3:-0}"; r4="${r4:-0}"
+	[ "$l1" -gt "$r1" ] && return 0
+	[ "$l1" -lt "$r1" ] && return 1
+	[ "$l2" -gt "$r2" ] && return 0
+	[ "$l2" -lt "$r2" ] && return 1
+	[ "$l3" -gt "$r3" ] && return 0
+	[ "$l3" -lt "$r3" ] && return 1
+	[ "$l4" -gt "$r4" ]
+}
+
+use_script_if_newer() {
+	local src="$1" src_rev cache_rev
+	[ -f "$src" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$src" || return 1
+	src_rev="$(script_rev "$src")"
+	if [ -f "$CACHE_SH" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$CACHE_SH"; then
+		cache_rev="$(script_rev "$CACHE_SH")"
+		if rev_newer "$cache_rev" "$src_rev"; then
+			return 0
+		fi
+	fi
+	cp -f "$src" "$CACHE_SH"
+	chmod +x "$CACHE_SH"
+}
+
 fetch_script() {
 	local tmp
 	tmp="$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
 	if curl -fsSL --max-time 20 "$PUBLIC_URL" -o "$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$tmp"; then
-		mv -f "$tmp" "$CACHE_SH"
+		use_script_if_newer "$tmp"
+		rm -f "$tmp"
 		info "Downloaded $PUBLIC_URL"
-		return 0
+	else
+		rm -f "$tmp"
+		info "Public download unavailable."
 	fi
-	rm -f "$tmp"
-	if [ -f "$HERE/valveOFFupdate.sh" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$HERE/valveOFFupdate.sh"; then
-		cp -f "$HERE/valveOFFupdate.sh" "$CACHE_SH"
-		info "Public download unavailable. Using local valveOFFupdate.sh."
-		return 0
-	fi
-	if [ -f "$HERE/../valveOFFupdate.sh" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$HERE/../valveOFFupdate.sh"; then
-		cp -f "$HERE/../valveOFFupdate.sh" "$CACHE_SH"
-		info "Public download unavailable. Using local valveOFFupdate.sh."
+	use_script_if_newer "$HERE/valveOFFupdate.sh" || true
+	use_script_if_newer "$HERE/../valveOFFupdate.sh" || true
+	if [ -f "$CACHE_SH" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$CACHE_SH"; then
+		info "Using valveOFFupdate.sh rev $(script_rev "$CACHE_SH")"
 		return 0
 	fi
 	die "Could not download $PUBLIC_URL"

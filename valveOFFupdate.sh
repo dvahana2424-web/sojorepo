@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.12"
+VALVEOFF_UPDATE_REV="2026.12.23.13"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -59,6 +59,49 @@ ok_done() { printf '[valveoff] SUCCESSFULLY FINISHED: %s\n' "$*"; }
 
 have_display() {
 	[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
+}
+
+script_rev_file() {
+	local file="$1"
+	grep -m1 '^VALVEOFF_UPDATE_REV=' "$file" 2>/dev/null | sed 's/^VALVEOFF_UPDATE_REV="//;s/"$//'
+}
+
+# Return 0 when rev $1 is newer than rev $2. Compare numeric date parts so
+# 2026.12.23.13 is newer than 2026.12.23.9.
+rev_newer() {
+	local left="$1" right="$2"
+	local l1 l2 l3 l4 r1 r2 r3 r4
+	[ -n "$left" ] || return 1
+	[ -n "$right" ] || return 0
+	[ "$left" = "$right" ] && return 1
+	IFS=. read -r l1 l2 l3 l4 _ <<< "$left"
+	IFS=. read -r r1 r2 r3 r4 _ <<< "$right"
+	l1="${l1:-0}"; l2="${l2:-0}"; l3="${l3:-0}"; l4="${l4:-0}"
+	r1="${r1:-0}"; r2="${r2:-0}"; r3="${r3:-0}"; r4="${r4:-0}"
+	[ "$l1" -gt "$r1" ] && return 0
+	[ "$l1" -lt "$r1" ] && return 1
+	[ "$l2" -gt "$r2" ] && return 0
+	[ "$l2" -lt "$r2" ] && return 1
+	[ "$l3" -gt "$r3" ] && return 0
+	[ "$l3" -lt "$r3" ] && return 1
+	[ "$l4" -gt "$r4" ]
+}
+
+keep_newer_cache() {
+	local incoming="$1"
+	local incoming_rev cache_rev
+	[ -f "$incoming" ] || return 1
+	grep -q '^# VALVEOFF_UPDATE_SH=1$' "$incoming" || return 1
+	incoming_rev="$(script_rev_file "$incoming")"
+	if [ -f "$CACHE_SH" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$CACHE_SH"; then
+		cache_rev="$(script_rev_file "$CACHE_SH")"
+		if rev_newer "$cache_rev" "$incoming_rev"; then
+			rm -f "$incoming"
+			return 0
+		fi
+	fi
+	mv -f "$incoming" "$CACHE_SH"
+	chmod +x "$CACHE_SH"
 }
 
 PROGRESS_PID=""
@@ -1829,8 +1872,7 @@ refresh_self() {
 	if curl -fsSL --max-time 20 "$VALVEOFF_PUBLIC_URL" -o "$tmp" \
 		&& grep -q '^# VALVEOFF_UPDATE_SH=1$' "$tmp" \
 		&& grep -q '^VALVEOFF_STEAM_VERSION=' "$tmp"; then
-		mv -f "$tmp" "$CACHE_SH"
-		chmod +x "$CACHE_SH"
+		keep_newer_cache "$tmp"
 		return 0
 	fi
 	rm -f "$tmp"
@@ -1838,13 +1880,22 @@ refresh_self() {
 }
 
 # If a newer public script was downloaded, continue in that script.
+# Never reload an older cached script over the running rev.
 reload_if_newer() {
 	local cmd="$1"
+	local cache_rev
 	shift || true
 	if [ "${VALVEOFF_RELOADED:-0}" = "1" ]; then
 		return 0
 	fi
-	if [ -f "$CACHE_SH" ] && ! cmp -s "$CACHE_SH" "$0"; then
+	[ -f "$CACHE_SH" ] || return 0
+	cache_rev="$(script_rev_file "$CACHE_SH")"
+	if rev_newer "$cache_rev" "$VALVEOFF_UPDATE_REV"; then
+		export VALVEOFF_RELOADED=1
+		export VALVEOFF_SCRIPT_SNAPSHOT=0
+		exec bash "$CACHE_SH" "$cmd" "$@"
+	fi
+	if [ "$cache_rev" = "$VALVEOFF_UPDATE_REV" ] && ! cmp -s "$CACHE_SH" "$0"; then
 		export VALVEOFF_RELOADED=1
 		export VALVEOFF_SCRIPT_SNAPSHOT=0
 		exec bash "$CACHE_SH" "$cmd" "$@"
@@ -1972,6 +2023,7 @@ guard() {
 
 watch() {
 	local last="" pid ticks=0
+	export VALVEOFF_IN_WATCH=1
 	notify "ValveOFF Updater" "Watching Steam starts."
 	ensure_updater_client
 	ensure_unlocks
@@ -2059,16 +2111,57 @@ install_client() {
 	install_icon || true
 
 	# Thin client: only the public URL is local. Pin and update logic stay in valveOFFupdate.sh.
+	# Keep the newer cached script if GitHub raw still serves an older rev.
+	local fetch_keep
+	fetch_keep="$(cat << 'KEEP'
+rev_of() {
+	grep -m1 '^VALVEOFF_UPDATE_REV=' "$1" 2>/dev/null | sed 's/^VALVEOFF_UPDATE_REV="//;s/"$//'
+}
+rev_newer() {
+	local left="$1" right="$2" l1 l2 l3 l4 r1 r2 r3 r4
+	[ -n "$left" ] || return 1
+	[ -n "$right" ] || return 0
+	[ "$left" = "$right" ] && return 1
+	IFS=. read -r l1 l2 l3 l4 _ <<< "$left"
+	IFS=. read -r r1 r2 r3 r4 _ <<< "$right"
+	l1="${l1:-0}"; l2="${l2:-0}"; l3="${l3:-0}"; l4="${l4:-0}"
+	r1="${r1:-0}"; r2="${r2:-0}"; r3="${r3:-0}"; r4="${r4:-0}"
+	[ "$l1" -gt "$r1" ] && return 0
+	[ "$l1" -lt "$r1" ] && return 1
+	[ "$l2" -gt "$r2" ] && return 0
+	[ "$l2" -lt "$r2" ] && return 1
+	[ "$l3" -gt "$r3" ] && return 0
+	[ "$l3" -lt "$r3" ] && return 1
+	[ "$l4" -gt "$r4" ]
+}
+keep_download() {
+	local incoming="$1" cache="$2" incoming_rev cache_rev
+	[ -f "$incoming" ] || return 1
+	grep -q '^# VALVEOFF_UPDATE_SH=1$' "$incoming" || return 1
+	incoming_rev="$(rev_of "$incoming")"
+	if [ -f "$cache" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$cache"; then
+		cache_rev="$(rev_of "$cache")"
+		if rev_newer "$cache_rev" "$incoming_rev"; then
+			rm -f "$incoming"
+			return 0
+		fi
+	fi
+	mv -f "$incoming" "$cache"
+	chmod +x "$cache"
+}
+KEEP
+)"
+
 	cat > "$guard_path" << EOF
 #!/usr/bin/env bash
 set -euo pipefail
 URL="$VALVEOFF_PUBLIC_URL"
 CACHE="$CACHE_SH"
 mkdir -p "$CACHE_DIR"
+$fetch_keep
 tmp="\$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
 if curl -fsSL --max-time 20 "\$URL" -o "\$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1\$' "\$tmp"; then
-	mv -f "\$tmp" "\$CACHE"
-	chmod +x "\$CACHE"
+	keep_download "\$tmp" "\$CACHE"
 else
 	rm -f "\$tmp"
 fi
@@ -2085,11 +2178,13 @@ set -euo pipefail
 URL="$VALVEOFF_PUBLIC_URL"
 CACHE="$CACHE_SH"
 mkdir -p "$CACHE_DIR"
+$fetch_keep
 tmp="\$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
 if curl -fsSL --max-time 20 "\$URL" -o "\$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1\$' "\$tmp"; then
-	mv -f "\$tmp" "\$CACHE"
+	keep_download "\$tmp" "\$CACHE"
+else
+	rm -f "\$tmp"
 fi
-rm -f "\$tmp"
 [ -f "\$CACHE" ] || exit 0
 exec bash "\$CACHE" watch
 EOF
@@ -2100,10 +2195,10 @@ set -euo pipefail
 URL="$VALVEOFF_PUBLIC_URL"
 CACHE="$CACHE_SH"
 mkdir -p "$CACHE_DIR"
+$fetch_keep
 tmp="\$(mktemp "$CACHE_DIR/fetch.XXXXXX")"
 if curl -fsSL --max-time 20 "\$URL" -o "\$tmp" && grep -q '^# VALVEOFF_UPDATE_SH=1\$' "\$tmp"; then
-	mv -f "\$tmp" "\$CACHE"
-	chmod +x "\$CACHE"
+	keep_download "\$tmp" "\$CACHE"
 else
 	rm -f "\$tmp"
 fi
@@ -2112,10 +2207,12 @@ exec bash "\$CACHE" "\${1:-update}"
 EOF
 	chmod +x "$guard_path" "$watch_path" "$updater_path"
 
-	if [ -f "$CACHE_SH" ]; then
-		:
-	elif [ -f "$0" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$0"; then
-		cp -f "$0" "$CACHE_SH"
+	if [ -f "$0" ] && grep -q '^# VALVEOFF_UPDATE_SH=1$' "$0"; then
+		local running_copy
+		running_copy="$(mktemp "$CACHE_DIR/valveOFFupdate.XXXXXX")"
+		cp -f "$0" "$running_copy"
+		keep_newer_cache "$running_copy"
+		rm -f "$running_copy"
 	fi
 
 	cat > "$HOME/.local/share/applications/valveoff-updater.desktop" << EOF
@@ -2153,7 +2250,15 @@ Restart=on-failure
 WantedBy=default.target
 EOF
 	systemctl --user daemon-reload >/dev/null 2>&1 || true
-	systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
+	systemctl --user enable valveoff-watch.service >/dev/null 2>&1 || true
+	# Install / Update must restart the watcher so the new script is the one running.
+	# Do not restart from inside the watch loop; that would kill the current check.
+	if [ "${VALVEOFF_IN_WATCH:-0}" = "1" ]; then
+		systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
+	else
+		systemctl --user restart valveoff-watch.service >/dev/null 2>&1 \
+			|| systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
+	fi
 
 	python3 - "$guard_path" "$PREFIX/steam-launch" << 'PY'
 import sys
@@ -2291,7 +2396,7 @@ main() {
 		uninstall-client) uninstall_client; ok_done "valveOFFupdate.sh uninstall-client" ;;
 		update)
 			if online; then refresh_self || true; reload_if_newer update; fi
-			ensure_updater_client
+			install_client
 			ensure_unlocks
 			pin_if_needed
 			ensure_payload
@@ -2299,9 +2404,8 @@ main() {
 			ok_done "valveOFFupdate.sh update"
 			;;
 		"" )
+			if online; then refresh_self || true; reload_if_newer ""; fi
 			install_client
-			if online; then refresh_self || true; fi
-			ensure_updater_client
 			ensure_unlocks
 			pin_if_needed
 			ensure_payload
