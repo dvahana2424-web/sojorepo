@@ -21,6 +21,14 @@ need() { command -v "$1" >/dev/null 2>&1 || die "Missing $1"; }
 need curl
 need bash
 need python3
+if [ -f /etc/os-release ]; then
+	# shellcheck disable=SC1091
+	. /etc/os-release
+	info "Detected OS: ${PRETTY_NAME:-$ID}"
+fi
+if [ -x /usr/bin/bazzite-steam ] || [ -f /usr/share/ublue-os/image-info.json ]; then
+	info "Bazzite Steam launcher detected."
+fi
 
 mkdir -p "$CACHE_DIR" "$ICONDIR" "$HOME/.local/share/icons/hicolor/48x48/apps"
 

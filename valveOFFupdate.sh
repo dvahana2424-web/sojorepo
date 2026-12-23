@@ -71,6 +71,57 @@ online() {
 	curl -fsSL --max-time 8 -o /dev/null "$VALVEOFF_PUBLIC_URL"
 }
 
+host_kind() {
+	if [ -f /etc/os-release ] && grep -q '^ID=steamos$' /etc/os-release; then
+		echo steamos
+		return 0
+	fi
+	if [ -f /usr/share/ublue-os/image-info.json ]; then
+		if grep -qi 'bazzite' /usr/share/ublue-os/image-info.json && grep -qi 'deck' /usr/share/ublue-os/image-info.json; then
+			echo bazzite-deck
+			return 0
+		fi
+		if grep -qi 'bazzite' /usr/share/ublue-os/image-info.json; then
+			echo bazzite
+			return 0
+		fi
+	fi
+	if [ -x /usr/bin/bazzite-steam ]; then
+		echo bazzite
+		return 0
+	fi
+	echo linux
+}
+
+steam_root() {
+	local root
+	while IFS= read -r root; do
+		if [ -d "$root/package" ] || [ -x "$root/steam.sh" ]; then
+			printf '%s\n' "$root"
+			return 0
+		fi
+	done < <(steam_roots)
+	printf '%s\n' "$HOME/.local/share/Steam"
+}
+
+deck_client_present() {
+	local root
+	root="$(steam_root)"
+	[ -f "$root/package/steam_client_steamdeck_stable_steamrt64.manifest" ] && return 0
+	[ -f "$root/package/steam_client_steamdeck_stable_steamrt64" ] && return 0
+	case "$(host_kind)" in
+		steamos|bazzite-deck) return 0 ;;
+	esac
+	return 1
+}
+
+require_deck_client() {
+	if deck_client_present; then
+		return 0
+	fi
+	die "Detected $(host_kind). This ValveOFF pin is for the Steam Deck steamrt64 client."
+}
+
 steam_roots() {
 	local root
 	for root in \
@@ -91,6 +142,7 @@ client_version() {
 			"$root/package/steam_client_steamdeck_stable_steamrt64.manifest" \
 			"$root/package/steam_client_steamdeck_stable_steamrt64" \
 			"$root/package/steam_client_steamrt64.manifest" \
+			"$root/package/steam_client_steamrt64" \
 			"$root/package/steam_client_ubuntu12.manifest"
 		do
 			if [ -f "$file" ]; then
@@ -118,6 +170,14 @@ stop_steam() {
 }
 
 steam_bin() {
+	if [ -x "$PREFIX/steam-launch" ]; then
+		echo "$PREFIX/steam-launch"
+		return 0
+	fi
+	if [ -x /usr/bin/bazzite-steam ]; then
+		echo /usr/bin/bazzite-steam
+		return 0
+	fi
 	if [ -x /usr/bin/steam ]; then
 		echo /usr/bin/steam
 	elif command -v steam >/dev/null 2>&1; then
@@ -130,12 +190,20 @@ steam_bin() {
 }
 
 launch_steam() {
-	local bin
+	local bin kind
+	kind="$(host_kind)"
 	# SteamOS /usr/bin/steam is steam-jupiter, which re-exports LD_AUDIT.
 	# On a pin mismatch, start the inner client directly so hammersteam.so stays unloaded.
-	if [ "${VALVEOFF_SKIP_HAMMER:-0}" = "1" ] && [ -x /usr/lib/steam/steam ]; then
+	if [ "${VALVEOFF_SKIP_HAMMER:-0}" = "1" ]; then
 		unset LD_AUDIT || true
-		exec /usr/lib/steam/steam -steamdeck -pipewire "$@"
+		if [ "$kind" = "steamos" ] && [ -x /usr/lib/steam/steam ]; then
+			exec /usr/lib/steam/steam -steamdeck -pipewire "$@"
+		fi
+	elif [ "$kind" != "steamos" ]; then
+		# Bazzite has no steam-jupiter. Load Hammer only when the pin matches.
+		if [ -f "$HOME/.local/share/Hammer/library-inject.so" ] && [ -f "$HOME/.local/share/Hammer/hammersteam.so" ]; then
+			export LD_AUDIT="$HOME/.local/share/Hammer/library-inject.so:$HOME/.local/share/Hammer/hammersteam.so"
+		fi
 	fi
 	bin="$(steam_bin)"
 	# shellcheck disable=SC2086
@@ -164,7 +232,7 @@ from pathlib import Path
 TARGET = os.environ["VALVEOFF_STEAM_VERSION"]
 TRACKING_SHA = os.environ["VALVEOFF_STEAMTRACKING_SHA"]
 UPSTREAM_MANIFEST = "steamdeck_stable_steamrt64"
-LOCAL_MANIFEST = "steam_client_steamdeck_stable_steamrt64"
+LOCAL_MANIFEST = os.environ.get("VALVEOFF_LOCAL_MANIFEST", "steam_client_steamdeck_stable_steamrt64")
 CDN = "http://media.steampowered.com/client/"
 TRACKING = "https://raw.githubusercontent.com/SteamTracking/SteamTracking"
 PORT = 1667
@@ -218,14 +286,29 @@ def steam_running() -> bool:
     return False
 
 
+def manifest_names() -> list[str]:
+    names = []
+    for name in (
+        LOCAL_MANIFEST,
+        "steam_client_steamdeck_stable_steamrt64",
+        "steam_client_steamrt64",
+    ):
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def read_version() -> str:
-    manifest = STEAM_DIR / "package" / f"{LOCAL_MANIFEST}.manifest"
-    if not manifest.is_file():
-        manifest = STEAM_DIR / "package" / LOCAL_MANIFEST
-    if not manifest.is_file():
-        return ""
-    match = re.search(r'"version"\s*"(\d+)"', manifest.read_text(errors="ignore"))
-    return match.group(1) if match else ""
+    for name in manifest_names():
+        manifest = STEAM_DIR / "package" / f"{name}.manifest"
+        if not manifest.is_file():
+            manifest = STEAM_DIR / "package" / name
+        if not manifest.is_file():
+            continue
+        match = re.search(r'"version"\s*"(\d+)"', manifest.read_text(errors="ignore"))
+        if match:
+            return match.group(1)
+    return ""
 
 
 def cfg_paths() -> list[Path]:
@@ -268,7 +351,7 @@ def stage() -> None:
     match = re.search(r'"version"\s*"(\d+)"', text)
     if not match or match.group(1) != TARGET:
         die(f"Pinned manifest version is {match.group(1) if match else '?'} not {TARGET}")
-    (CACHE / LOCAL_MANIFEST).write_text(text)
+    (CACHE / "steam_client_steamdeck_stable_steamrt64").write_text(text)
     files = []
     seen = set()
     for name in re.findall(r'"file"\s*"([^"]+)"', text):
@@ -324,6 +407,8 @@ def steam_sh() -> str:
     for candidate in (
         HOME / ".steam" / "steam" / "steam.sh",
         STEAM_DIR / "steam.sh",
+        HOME / ".local" / "share" / "Steam" / "steam.sh",
+        Path("/usr/bin/steam"),
         Path("/usr/lib/steam/bin_steam.sh"),
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -343,9 +428,10 @@ def apply() -> None:
     clear_sentinel()
     remove_steam_cfg()
 
-    manifest = (CACHE / LOCAL_MANIFEST).read_text()
-    (pkg / LOCAL_MANIFEST).write_text(manifest)
-    (pkg / f"{LOCAL_MANIFEST}.manifest").write_text(manifest)
+    manifest = (CACHE / "steam_client_steamdeck_stable_steamrt64").read_text()
+    for name in manifest_names():
+        (pkg / name).write_text(manifest)
+        (pkg / f"{name}.manifest").write_text(manifest)
     (pkg / "beta").write_text("steamdeck_stable")
 
     server = serve()
@@ -413,9 +499,19 @@ PY
 }
 
 run_pin() {
+	local local_manifest="steam_client_steamdeck_stable_steamrt64"
+	local root
+	require_deck_client
+	root="$(steam_root)"
+	if [ ! -f "$root/package/steam_client_steamdeck_stable_steamrt64.manifest" ] \
+		&& [ -f "$root/package/steam_client_steamrt64.manifest" ]; then
+		local_manifest="steam_client_steamrt64"
+	fi
 	write_pin_py
+	STEAM_DIR="$root" \
 	VALVEOFF_STEAM_VERSION="$VALVEOFF_STEAM_VERSION" \
 	VALVEOFF_STEAMTRACKING_SHA="$VALVEOFF_STEAMTRACKING_SHA" \
+	VALVEOFF_LOCAL_MANIFEST="$local_manifest" \
 	python3 "$CACHE_DIR/pin_client.py"
 }
 
@@ -464,6 +560,8 @@ reload_if_newer() {
 pin_if_needed() {
 	local current action
 	current="$(client_version)"
+	require_deck_client
+	info "Host: $(host_kind)"
 	info "Steam Beta Branch: $VALVEOFF_STEAM_BRANCH"
 	info "Steam Version: ${current:-unknown}"
 	info "ValveOFF pin from valveOFFupdate.sh: $VALVEOFF_STEAM_VERSION"
@@ -491,6 +589,7 @@ steam.cfg will be removed before the ${action}, then written again."; then
 status() {
 	local current
 	current="$(client_version)"
+	echo "Host: $(host_kind)"
 	echo "Steam Beta Branch: $VALVEOFF_STEAM_BRANCH"
 	echo "Steam Version: ${current:-unknown}"
 	echo "ValveOFF pin: $VALVEOFF_STEAM_VERSION"
@@ -697,16 +796,18 @@ EOF
 	systemctl --user daemon-reload >/dev/null 2>&1 || true
 	systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
 
-	python3 - "$guard_path" << 'PY'
+	python3 - "$guard_path" "$PREFIX/steam-launch" << 'PY'
 import sys
 from pathlib import Path
 guard = sys.argv[1]
+launch_file = Path(sys.argv[2])
 home = Path.home()
 candidates = [
     home / ".local/share/applications/steam.desktop",
     home / ".local/share/applications/com.valvesoftware.Steam.desktop",
     Path("/usr/share/applications/steam.desktop"),
     Path("/usr/share/applications/com.valvesoftware.Steam.desktop"),
+    Path("/usr/share/applications/bazzite-steam.desktop"),
     Path("/var/lib/flatpak/exports/share/applications/com.valvesoftware.Steam.desktop"),
     home / ".local/share/flatpak/exports/share/applications/com.valvesoftware.Steam.desktop",
 ]
@@ -720,31 +821,71 @@ if source != user_desktop:
 backup = Path(str(user_desktop) + ".valveoff-backup")
 if not backup.exists():
     backup.write_text(user_desktop.read_text())
-out = []
-for line in user_desktop.read_text().splitlines():
-    if line.startswith("Exec=") and "valveoff-steam-guard" not in line and "steam" in line.lower():
-        kept = [p for p in line.split()[1:] if p.startswith("steam://") or p in ("%U", "%u")]
-        line = "Exec=" + guard + ((" " + " ".join(kept)) if kept else "")
-    out.append(line)
-user_desktop.write_text("\n".join(out) + "\n")
-print("hooked", user_desktop)
+
+def original_launch(text: str) -> str:
+    for line in text.splitlines():
+        if not line.startswith("Exec=") or "valveoff-steam-guard" in line:
+            continue
+        parts = line[5:].split()
+        cmd = []
+        for part in parts:
+            if part.startswith("steam://") or part in ("%U", "%u", "%f", "%F"):
+                break
+            cmd.append(part)
+        if cmd:
+            return " ".join(cmd)
+    if Path("/usr/bin/bazzite-steam").is_file():
+        return "/usr/bin/bazzite-steam"
+    return "/usr/bin/steam"
+
+launch_file.write_text(original_launch(backup.read_text()) + "\n")
+launch_file.chmod(0o755)
+
+def hook(path: Path) -> None:
+    out = []
+    for line in path.read_text().splitlines():
+        low = line.lower()
+        if line.startswith("Exec=") and "valveoff-steam-guard" not in line and ("steam" in low or "bazzite-steam" in low):
+            kept = [p for p in line.split()[1:] if p.startswith("steam://") or p in ("%U", "%u")]
+            line = "Exec=" + guard + ((" " + " ".join(kept)) if kept else "")
+        out.append(line)
+    path.write_text("\n".join(out) + "\n")
+    print("hooked", path)
+
+hook(user_desktop)
+for extra in (
+    home / ".local/share/applications/com.valvesoftware.Steam.desktop",
+    home / ".local/share/applications/bazzite-steam.desktop",
+):
+    if extra.is_file() and extra != user_desktop:
+        extra_backup = Path(str(extra) + ".valveoff-backup")
+        if not extra_backup.exists():
+            extra_backup.write_text(extra.read_text())
+        hook(extra)
 PY
 
 	# SteamOS keeps /usr read-only. Do not ask for sudo or write steam-jupiter.
 	# On a pin mismatch the start guard launches the inner Steam client without LD_AUDIT.
 	update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 	info "Installed thin ValveOFF client to $PREFIX"
+	info "Host: $(host_kind)"
 	info "Pin and updates come from $VALVEOFF_PUBLIC_URL"
 }
 
 uninstall_client() {
 	local desktop="$HOME/.local/share/applications/steam.desktop"
-	if [ -f "$desktop.valveoff-backup" ]; then
-		cp -a "$desktop.valveoff-backup" "$desktop"
-		rm -f "$desktop.valveoff-backup"
-	elif [ -f "$desktop" ]; then
-		sed -i "s|$PREFIX/bin/valveoff-steam-guard|/usr/bin/steam|g" "$desktop"
-	fi
+	local extra
+	for extra in "$desktop" \
+		"$HOME/.local/share/applications/com.valvesoftware.Steam.desktop" \
+		"$HOME/.local/share/applications/bazzite-steam.desktop"
+	do
+		if [ -f "$extra.valveoff-backup" ]; then
+			cp -a "$extra.valveoff-backup" "$extra"
+			rm -f "$extra.valveoff-backup"
+		elif [ -f "$extra" ] && grep -q 'valveoff-steam-guard' "$extra"; then
+			sed -i "s|$PREFIX/bin/valveoff-steam-guard|/usr/bin/steam|g" "$extra"
+		fi
+	done
 	systemctl --user disable --now valveoff-watch.service >/dev/null 2>&1 || true
 	rm -f "$HOME/.config/systemd/user/valveoff-watch.service"
 	rm -f "$HOME/.config/autostart/valveoff-watch.desktop"

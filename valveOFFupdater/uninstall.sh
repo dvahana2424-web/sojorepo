@@ -14,12 +14,17 @@ DESKTOP="$HOME/.local/share/applications/steam.desktop"
 info() { printf '[valveoff-updater-uninstall] %s\n' "$*"; }
 
 restore_steam_desktop() {
-	if [ -f "$DESKTOP.valveoff-backup" ]; then
-		cp -a "$DESKTOP.valveoff-backup" "$DESKTOP"
-		rm -f "$DESKTOP.valveoff-backup"
-		info "Restored $DESKTOP"
-		return 0
-	fi
+	local desktop
+	for desktop in "$DESKTOP" \
+		"$HOME/.local/share/applications/com.valvesoftware.Steam.desktop" \
+		"$HOME/.local/share/applications/bazzite-steam.desktop"
+	do
+		if [ -f "$desktop.valveoff-backup" ]; then
+			cp -a "$desktop.valveoff-backup" "$desktop"
+			rm -f "$desktop.valveoff-backup"
+			info "Restored $desktop"
+		fi
+	done
 	if [ -f "$DESKTOP" ] && grep -q 'valveoff-steam-guard' "$DESKTOP"; then
 		python3 - "$DESKTOP" << 'PY'
 import sys
