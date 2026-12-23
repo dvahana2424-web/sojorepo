@@ -12,6 +12,7 @@ CACHE_SH="$CACHE_DIR/valveOFFupdate.sh"
 DESKTOP="$HOME/.local/share/applications/steam.desktop"
 
 info() { printf '[valveoff-updater-uninstall] %s\n' "$*"; }
+info "SUCCESSFULLY INITIALIZED: valveOFFupdater/uninstall.sh"
 
 restore_steam_desktop() {
 	local desktop
@@ -80,3 +81,4 @@ update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || tru
 
 info "ValveOFF Updater removed."
 info "ValveOFF / Hammer files and steam.cfg were left in place."
+info "SUCCESSFULLY FINISHED: valveOFFupdater/uninstall.sh"

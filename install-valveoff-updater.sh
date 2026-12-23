@@ -16,6 +16,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
 info() { printf '[valveoff-updater-install] %s\n' "$*"; }
 die() { printf '[valveoff-updater-install] ERROR: %s\n' "$*" >&2; exit 1; }
+info "SUCCESSFULLY INITIALIZED: install-valveoff-updater.sh"
 
 need() { command -v "$1" >/dev/null 2>&1 || die "Missing $1"; }
 need curl
@@ -114,3 +115,4 @@ else
 fi
 info "Steam start checks read the pin from $PUBLIC_URL"
 info "Uninstall with: bash uninstall-valveoff-updater.sh"
+info "SUCCESSFULLY FINISHED: install-valveoff-updater.sh"

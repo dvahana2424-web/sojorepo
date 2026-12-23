@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.4"
+VALVEOFF_UPDATE_REV="2026.12.23.6"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -32,9 +32,29 @@ ICON="$HOME/.local/share/icons/hicolor/256x256/apps/valveoff-updater.png"
 
 mkdir -p "$CACHE_DIR"
 
+# Watch and other launchers refresh CACHE_SH while a command is running.
+# Bash reads a script incrementally, so replacing CACHE_SH mid-run can make a
+# successful pin exit with a syntax error. Run from a private snapshot instead.
+if [ "${VALVEOFF_SCRIPT_SNAPSHOT:-0}" != "1" ]; then
+	_valveoff_src="$0"
+	if [ ! -f "$_valveoff_src" ]; then
+		_valveoff_src="$CACHE_SH"
+	fi
+	if [ -f "$_valveoff_src" ]; then
+		_valveoff_snap="$CACHE_DIR/valveOFFupdate.run.$$.sh"
+		cat "$_valveoff_src" > "$_valveoff_snap"
+		chmod +x "$_valveoff_snap"
+		export VALVEOFF_SCRIPT_SNAPSHOT=1
+		exec bash "$_valveoff_snap" "$@"
+	fi
+fi
+trap 'rm -f "$CACHE_DIR/valveOFFupdate.run.$$.sh"' EXIT
+
 log() { printf '%s %s\n' "$(date -Iseconds)" "$*" >> "$LOG"; }
 info() { printf '[valveoff] %s\n' "$*"; }
 die() { printf '[valveoff] ERROR: %s\n' "$*" >&2; exit 1; }
+ok_init() { printf '[valveoff] SUCCESSFULLY INITIALIZED: %s\n' "$*"; }
+ok_done() { printf '[valveoff] SUCCESSFULLY FINISHED: %s\n' "$*"; }
 
 have_display() {
 	[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
@@ -376,6 +396,7 @@ TARGET = os.environ["VALVEOFF_STEAM_VERSION"]
 TRACKING_SHA = os.environ["VALVEOFF_STEAMTRACKING_SHA"]
 STEAMCLIENT_MD5 = os.environ["VALVEOFF_STEAMCLIENT_MD5"]
 STEAM_BIN_MD5 = os.environ["VALVEOFF_STEAM_BIN_MD5"]
+FORCE = os.environ.get("VALVEOFF_FORCE_PIN", "0") == "1"
 UPSTREAM_MANIFEST = "steamdeck_stable_steamrt64"
 LOCAL_MANIFEST = os.environ.get("VALVEOFF_LOCAL_MANIFEST", "steam_client_steamdeck_stable_steamrt64")
 CDN = "http://media.steampowered.com/client/"
@@ -402,6 +423,14 @@ CACHE = HOME / ".cache" / "valveoff-updater" / f"{LOCAL_MANIFEST}-{TARGET}"
 
 def log(msg: str) -> None:
     print(f"[valveoff-pin] {msg}", flush=True)
+
+
+def ok_init(msg: str) -> None:
+    print(f"[valveoff-pin] SUCCESSFULLY INITIALIZED: {msg}", flush=True)
+
+
+def ok_done(msg: str) -> None:
+    print(f"[valveoff-pin] SUCCESSFULLY FINISHED: {msg}", flush=True)
 
 
 def die(msg: str) -> None:
@@ -647,6 +676,35 @@ def steam_sh() -> str:
     return ""
 
 
+def restore_heal_backups() -> None:
+    steamrt64 = STEAM_DIR / "steamrt64"
+    for name in ("steam", "steamclient.so"):
+        live = steamrt64 / name
+        backup = steamrt64 / f"{name}.valveoff-heal"
+        if not live.is_file() and backup.is_file():
+            backup.replace(live)
+            log(f"Restored {live} from {backup.name}")
+
+
+def require_steamrt64() -> None:
+    restore_heal_backups()
+    steam_bin = STEAM_DIR / "steamrt64" / "steam"
+    if not steam_bin.is_file():
+        die(
+            "steamrt64/steam is missing. Pin must keep that binary in place so "
+            "steam.sh starts the steamrt64 bootstrap, not ubuntu12_32/steam."
+        )
+
+
+def remove_installed() -> None:
+    pkg = STEAM_DIR / "package"
+    if not pkg.is_dir():
+        return
+    for path in sorted(pkg.glob("*.installed")):
+        path.unlink()
+        log(f"Removed {path.name} so Steam reinstalls the client files")
+
+
 def mark_client_stale() -> None:
     # A false pin can leave the manifest at TARGET while the binaries stay old.
     # Steam then believes it is already current. Mark the installed version stale
@@ -704,6 +762,7 @@ def tail_bootstrap(stop: threading.Event) -> None:
 
 
 def apply() -> None:
+    require_steamrt64()
     pkg = STEAM_DIR / "package"
     pkg.mkdir(parents=True, exist_ok=True)
     backup = STEAM_DIR / f"package.valveoff-backup-{int(time.time())}"
@@ -715,8 +774,12 @@ def apply() -> None:
     remove_steam_cfg()
     # Do not write the target manifest before Steam extracts packages.
     # If the manifest already says TARGET, Steam can skip a real reinstall.
-    if read_version() == TARGET or not client_files_ok():
+    # Keep steamrt64/steam in place. Removing it makes steam.sh fall back to
+    # the old ubuntu12_32 bootstrap, which can report success without writing
+    # the real steamrt64 client files.
+    if FORCE or read_version() == TARGET or not client_files_ok():
         mark_client_stale()
+        remove_installed()
 
     server = serve()
     stop = threading.Event()
@@ -759,13 +822,15 @@ def apply() -> None:
                 log("steam | " + line)
         rc = proc.wait()
         log(f"steam.sh exited {rc}")
+        if rc != 0:
+            log("steam.sh exit is ignored if the pinned client files are present")
     finally:
         stop.set()
         watcher.join(timeout=2)
         server.shutdown()
         server.server_close()
 
-    deadline = time.time() + 20
+    deadline = time.time() + 60
     while time.time() < deadline and not client_files_ok():
         time.sleep(1)
 
@@ -779,20 +844,26 @@ def apply() -> None:
     write_steam_cfg()
     clear_sentinel()
     progress(100, f"Steam client pinned at {TARGET}")
+    ok_done(f"pin_client.py Steam {TARGET}")
 
 
 def main() -> int:
+    ok_init("pin_client.py")
     current = read_version()
     log(f"Installed steamrt64 client: {current or 'unknown'}")
     log(f"ValveOFF target: {TARGET}")
-    if current == TARGET and client_files_ok():
+    if FORCE:
+        log("Force pin requested. Reinstalling the pinned Steam client.")
+    if current == TARGET and client_files_ok() and not FORCE:
         if not steam_running():
             clear_sentinel()
             write_steam_cfg()
         progress(100, "Already on the compatible client. Updates blocked.")
+        ok_done("pin_client.py already on the compatible client")
         return 0
     if steam_running():
         die("Close Steam first, then run the pin again.")
+    require_steamrt64()
     if current == TARGET and not client_files_ok():
         progress(1, "Manifest matches the pin, but Steam client files are wrong. Reinstalling the same pin.")
     stage()
@@ -807,6 +878,7 @@ PY
 }
 
 run_pin() {
+	local force="${1:-0}"
 	local local_manifest="steam_client_steamdeck_stable_steamrt64"
 	local root line pct text rc=0
 	require_deck_client
@@ -824,6 +896,7 @@ run_pin() {
 	VALVEOFF_STEAMCLIENT_MD5="$VALVEOFF_STEAMCLIENT_MD5" \
 	VALVEOFF_STEAM_BIN_MD5="$VALVEOFF_STEAM_BIN_MD5" \
 	VALVEOFF_LOCAL_MANIFEST="$local_manifest" \
+	VALVEOFF_FORCE_PIN="$force" \
 	PYTHONUNBUFFERED=1 \
 	python3 "$CACHE_DIR/pin_client.py" | while IFS= read -r line; do
 		printf '%s\n' "$line"
@@ -1236,6 +1309,7 @@ reload_if_newer() {
 	fi
 	if [ -f "$CACHE_SH" ] && ! cmp -s "$CACHE_SH" "$0"; then
 		export VALVEOFF_RELOADED=1
+		export VALVEOFF_SCRIPT_SNAPSHOT=0
 		exec bash "$CACHE_SH" "$cmd" "$@"
 	fi
 }
@@ -1259,7 +1333,7 @@ pin_if_needed() {
 	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && ! client_files_ok; then
 		info "Steam manifest says $VALVEOFF_STEAM_VERSION, but the client files are not that build. Reinstalling the same pin."
 		stop_steam
-		run_pin
+		run_pin 1
 		client_files_ok || die "Self-heal failed. Steam client files still do not match pin $VALVEOFF_STEAM_VERSION."
 		return 0
 	fi
@@ -1275,7 +1349,7 @@ steam.cfg will be removed before the ${action}, then written again."; then
 		die "Client was not changed. hammersteam.so stays unloaded until the client is ${VALVEOFF_STEAM_VERSION}."
 	fi
 	stop_steam
-	run_pin
+	run_pin 1
 	current="$(client_version)"
 	[ "$current" = "$VALVEOFF_STEAM_VERSION" ] || die "Pin failed. Client is ${current:-unknown}."
 }
@@ -1353,7 +1427,7 @@ guard() {
 	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && ! client_files_ok; then
 		notify "ValveOFF Updater" "Steam client files do not match pin ${VALVEOFF_STEAM_VERSION}. Reinstalling the same pin."
 		stop_steam || true
-		run_pin || notify "ValveOFF Updater" "Steam self-heal failed."
+		run_pin 1 || notify "ValveOFF Updater" "Steam self-heal failed."
 		current="$(client_version)"
 	fi
 	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
@@ -1376,7 +1450,7 @@ hammersteam.so will not be loaded.
 
 ${action^} Steam to ${VALVEOFF_STEAM_VERSION} now?"; then
 		stop_steam || true
-		if run_pin; then
+		if run_pin 1; then
 			current="$(client_version)"
 		fi
 		if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok; then
@@ -1668,15 +1742,17 @@ EOF
 
 main() {
 	local cmd="${1:-}"
+	local label="${cmd:-install}"
+	ok_init "valveOFFupdate.sh ${label}"
 	case "$cmd" in
-		status) status ;;
-		pin) stop_steam; run_pin ;;
-		install) install_valveoff ;;
-		guard) shift; guard "$@" ;;
-		watch) watch ;;
-		notify-start) check_on_start ;;
-		install-client) install_client ;;
-		uninstall-client) uninstall_client ;;
+		status) status; ok_done "valveOFFupdate.sh status" ;;
+		pin) stop_steam; run_pin 1; ok_done "valveOFFupdate.sh pin" ;;
+		install) install_valveoff; ok_done "valveOFFupdate.sh install" ;;
+		guard) shift; ok_init "valveOFFupdate.sh guard"; guard "$@"; ok_done "valveOFFupdate.sh guard" ;;
+		watch) watch; ok_done "valveOFFupdate.sh watch" ;;
+		notify-start) check_on_start; ok_done "valveOFFupdate.sh notify-start" ;;
+		install-client) install_client; ok_done "valveOFFupdate.sh install-client" ;;
+		uninstall-client) uninstall_client; ok_done "valveOFFupdate.sh uninstall-client" ;;
 		update)
 			if online; then refresh_self || true; reload_if_newer update; fi
 			ensure_updater_client
@@ -1684,6 +1760,7 @@ main() {
 			pin_if_needed
 			ensure_payload
 			notify "ValveOFF Updater" "ValveOFF is installed for Steam ${VALVEOFF_STEAM_VERSION}."
+			ok_done "valveOFFupdate.sh update"
 			;;
 		"" )
 			install_client
@@ -1693,8 +1770,9 @@ main() {
 			pin_if_needed
 			ensure_payload
 			notify "ValveOFF Updater" "ValveOFF Updater is installed. Pin ${VALVEOFF_STEAM_VERSION}."
+			ok_done "valveOFFupdate.sh install"
 			;;
-		-h|--help|help) usage ;;
+		-h|--help|help) usage; ok_done "valveOFFupdate.sh help" ;;
 		*) usage; exit 1 ;;
 	esac
 }
