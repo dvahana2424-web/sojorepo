@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.8"
+VALVEOFF_UPDATE_REV="2026.12.23.9"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -1089,12 +1089,186 @@ client_matches_pin() {
 	[ "$current" = "$VALVEOFF_STEAM_VERSION" ] && client_files_ok
 }
 
+# Splash hang from 2026-12-23: pin and hashes already matched, login reached
+# Success, CreateMainWindow ran, but GetDesiredSteamUIWindows never ran and
+# Steam stayed on the 700x440 splash. After Force Steam Client Heal the same
+# pin wrote GetDesiredSteamUIWindows and the desktop window opened.
+steam_ui_log() {
+	printf '%s\n' "$(steam_root)/logs/steamui_html.txt"
+}
+
+steam_ui_splash_stuck() {
+	local log timeout
+	steam_running || return 1
+	log="$(steam_ui_log)"
+	[ -f "$log" ] || return 1
+	timeout="${VALVEOFF_UI_STUCK_TIMEOUT:-45}"
+	python3 - "$log" "$timeout" << 'PY'
+import datetime
+import re
+import sys
+from pathlib import Path
+
+log = Path(sys.argv[1])
+timeout = int(sys.argv[2])
+text = log.read_text(errors="replace")
+idx = text.rfind("Client version:")
+if idx < 0:
+    raise SystemExit(1)
+session = text[idx:]
+if "GetDesiredSteamUIWindows" in session:
+    raise SystemExit(1)
+creates = list(re.finditer(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] CreateMainWindow:", session))
+if not creates:
+    raise SystemExit(1)
+started = datetime.datetime.strptime(creates[-1].group(1), "%Y-%m-%d %H:%M:%S")
+age = (datetime.datetime.now() - started).total_seconds()
+raise SystemExit(0 if age >= timeout else 1)
+PY
+}
+
+steam_ui_status() {
+	if ! steam_running; then
+		echo "SteamUICheck: Steam is not running"
+		return 0
+	fi
+	if steam_ui_splash_stuck; then
+		echo "SteamUICheck: splash hang — CreateMainWindow without GetDesiredSteamUIWindows"
+		return 0
+	fi
+	if python3 - "$(steam_ui_log)" << 'PY'
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text(errors="replace") if Path(sys.argv[1]).is_file() else ""
+idx = text.rfind("Client version:")
+session = text[idx:] if idx >= 0 else ""
+raise SystemExit(0 if "GetDesiredSteamUIWindows" in session else 1)
+PY
+	then
+		echo "SteamUICheck: desktop UI ready"
+		return 0
+	fi
+	echo "SteamUICheck: Steam is starting"
+}
+
+ensure_steam_cfg() {
+	local root cfg
+	client_matches_pin || return 0
+	root="$(steam_root)"
+	cfg="$root/steam.cfg"
+	if [ -f "$cfg" ] && grep -q 'BootStrapperInhibitAll=enable' "$cfg" && grep -q 'BootStrapperForceSelfUpdate=disable' "$cfg"; then
+		return 0
+	fi
+	printf 'BootStrapperInhibitAll=enable\nBootStrapperForceSelfUpdate=disable\n' > "$cfg"
+	info "Restored $cfg so Steam stays on pin $VALVEOFF_STEAM_VERSION."
+}
+
+stop_steam_soft() {
+	local waited=0
+	if steam_running; then
+		info "Closing Steam"
+		steam -shutdown >/dev/null 2>&1 || true
+		while steam_running && [ "$waited" -lt 15 ]; do
+			sleep 1
+			waited=$((waited + 1))
+		done
+	fi
+	if steam_running; then
+		info "Steam did not exit. Stopping leftover Steam processes."
+		pkill -x steam >/dev/null 2>&1 || true
+		pkill -x steamwebhelper >/dev/null 2>&1 || true
+		sleep 2
+	fi
+	if steam_running; then
+		return 1
+	fi
+	return 0
+}
+
+# Same steps as the working AppImage Force Steam Client Heal. Do not change
+# that AppImage button. Watch and guard call this path when the splash hang
+# is detected.
+force_heal_client() {
+	local root pin_rc=0
+	root="$(steam_root)"
+	info "Force Steam Client Heal for pin $VALVEOFF_STEAM_VERSION"
+	stop_steam_soft || return 1
+	info "Clearing cached Steam client packages for pin $VALVEOFF_STEAM_VERSION"
+	rm -rf "$CACHE_DIR"/steam_client_steamdeck_stable_steamrt64-"$VALVEOFF_STEAM_VERSION" \
+		"$CACHE_DIR"/steam_client_steamrt64-"$VALVEOFF_STEAM_VERSION" \
+		"$CACHE_DIR"/pin_client.py
+	rm -f "$root/package/"*.installed
+	if [ ! -f "$root/steamrt64/steam" ] && [ -f "$root/steamrt64/steam.valveoff-heal" ]; then
+		mv -f "$root/steamrt64/steam.valveoff-heal" "$root/steamrt64/steam"
+	fi
+	if [ ! -f "$root/steamrt64/steamclient.so" ] && [ -f "$root/steamrt64/steamclient.so.valveoff-heal" ]; then
+		mv -f "$root/steamrt64/steamclient.so.valveoff-heal" "$root/steamrt64/steamclient.so"
+	fi
+	set +e
+	(
+		run_pin 1
+	)
+	pin_rc=$?
+	set -e
+	if [ "$pin_rc" -eq 0 ] || client_matches_pin; then
+		ensure_steam_cfg
+		return 0
+	fi
+	return 1
+}
+
+relaunch_steam_with_hammer() {
+	if steam_running && hammer_maps_loaded && ! steam_ui_splash_stuck; then
+		return 0
+	fi
+	if steam_running; then
+		stop_steam_soft || return 1
+	fi
+	if [ -x "$PREFIX/bin/valveoff-steam-guard" ]; then
+		nohup "$PREFIX/bin/valveoff-steam-guard" >/dev/null 2>&1 &
+	else
+		(
+			launch_steam
+		) >/dev/null 2>&1 &
+	fi
+}
+
+auto_force_heal_if_splash_stuck() {
+	local now last=0
+	client_matches_pin || return 0
+	steam_ui_splash_stuck || return 0
+	now="$(date +%s)"
+	[ -f "$CACHE_DIR/ui-heal-stamp" ] && last="$(cat "$CACHE_DIR/ui-heal-stamp" 2>/dev/null || echo 0)"
+	if [ $((now - last)) -lt 600 ]; then
+		info "Splash hang detected, but Force Steam Client Heal already ran in the last 10 minutes."
+		return 0
+	fi
+	printf '%s\n' "$now" > "$CACHE_DIR/ui-heal-stamp"
+	notify "ValveOFF Updater" "Steam stayed on the splash after pin ${VALVEOFF_STEAM_VERSION}. Running Force Steam Client Heal."
+	log "splash hang detected: CreateMainWindow without GetDesiredSteamUIWindows"
+	if force_heal_client; then
+		notify "ValveOFF Updater" "Force Steam Client Heal finished. Restarting Steam."
+		relaunch_steam_with_hammer || notify "ValveOFF Updater" "Force Steam Client Heal finished, but Steam did not restart."
+		return 0
+	fi
+	notify "ValveOFF Updater" "Force Steam Client Heal failed after the splash hang."
+	return 1
+}
+
+schedule_ui_heal_check() {
+	(
+		sleep 50
+		auto_force_heal_if_splash_stuck || true
+	) >/dev/null 2>&1 &
+}
+
 auto_pin_client() {
 	local current
 	restore_steamrt64_launcher || true
 	current="$(client_version)"
 	if client_matches_pin; then
 		info "Steam client already matches pin $VALVEOFF_STEAM_VERSION."
+		ensure_steam_cfg
 		return 0
 	fi
 	info "Steam client is ${current:-unknown}. Restoring pin $VALVEOFF_STEAM_VERSION automatically."
@@ -1616,6 +1790,7 @@ status() {
 	else
 		echo "HammerLoad: Steam is not running"
 	fi
+	steam_ui_status
 }
 
 check_on_start() {
@@ -1651,6 +1826,7 @@ guard() {
 		auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
 	fi
 	if client_matches_pin; then
+		ensure_steam_cfg
 		if online && payload_needs_update; then
 			if ! payload_files_ok; then
 				notify "ValveOFF Updater" "ValveOFF payload is missing, corrupt, or out of date."
@@ -1659,6 +1835,7 @@ guard() {
 		fi
 		unset VALVEOFF_SKIP_HAMMER || true
 		schedule_hammer_check
+		schedule_ui_heal_check
 		launch_steam "$@"
 		return 0
 	fi
@@ -1675,6 +1852,8 @@ watch() {
 	if ! client_matches_pin; then
 		auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
 	fi
+	ensure_steam_cfg
+	auto_force_heal_if_splash_stuck || true
 	while true; do
 		pid="$(pgrep -n -x steam || true)"
 		ticks=$((ticks + 1))
@@ -1682,6 +1861,7 @@ watch() {
 		if [ $((ticks % 8)) -eq 0 ]; then
 			ensure_updater_client
 			ensure_unlocks
+			ensure_steam_cfg
 			if ! client_matches_pin; then
 				now="$(date +%s)"
 				last_pin=0
@@ -1690,6 +1870,8 @@ watch() {
 					printf '%s\n' "$now" > "$CACHE_DIR/pin-retry"
 					auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
 				fi
+			else
+				auto_force_heal_if_splash_stuck || true
 			fi
 		fi
 		if ! payload_files_ok; then
@@ -1727,6 +1909,9 @@ watch() {
 			check_on_start
 			if ! client_matches_pin; then
 				auto_pin_client || notify "ValveOFF Updater" "Steam self-heal failed."
+			else
+				ensure_steam_cfg
+				schedule_ui_heal_check
 			fi
 			check_hammer_load || true
 		fi
@@ -1950,6 +2135,7 @@ ValveOFF update script
   valveOFFupdate.sh update       same as above, without reinstalling the thin client
   valveOFFupdate.sh status
   valveOFFupdate.sh pin
+  valveOFFupdate.sh heal         Force Steam Client Heal, same path as the AppImage button
   valveOFFupdate.sh install
   valveOFFupdate.sh guard        Steam start check, then launch Steam
   valveOFFupdate.sh watch        notify on every Steam start
@@ -1965,6 +2151,10 @@ main() {
 	case "$cmd" in
 		status) status; ok_done "valveOFFupdate.sh status" ;;
 		pin) stop_steam; run_pin 1; ok_done "valveOFFupdate.sh pin" ;;
+		heal)
+			force_heal_client || die "Force Steam Client Heal failed."
+			ok_done "valveOFFupdate.sh heal"
+			;;
 		install) install_valveoff; ok_done "valveOFFupdate.sh install" ;;
 		guard) shift; ok_init "valveOFFupdate.sh guard"; guard "$@"; ok_done "valveOFFupdate.sh guard" ;;
 		watch) watch; ok_done "valveOFFupdate.sh watch" ;;
