@@ -52,6 +52,27 @@ systemctl --user daemon-reload >/dev/null 2>&1 || true
 rm -f "$HOME/.config/autostart/valveoff-watch.desktop"
 rm -f "$HOME/.local/share/applications/valveoff-updater.desktop"
 restore_steam_desktop
+if [ -f /usr/local/bin/steam ] && grep -q 'valveoff-bazzite-wrapper' /usr/local/bin/steam 2>/dev/null; then
+	if [ -f /usr/local/bin/steam.valveoff.bak ]; then
+		if [ "$(id -u)" -eq 0 ]; then
+			install -m 0755 /usr/local/bin/steam.valveoff.bak /usr/local/bin/steam
+			rm -f /usr/local/bin/steam.valveoff.bak
+		elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null 2>&1; then
+			pkexec install -m 0755 /usr/local/bin/steam.valveoff.bak /usr/local/bin/steam || true
+			pkexec rm -f /usr/local/bin/steam.valveoff.bak || true
+		elif [ -r /dev/tty ]; then
+			sudo install -m 0755 /usr/local/bin/steam.valveoff.bak /usr/local/bin/steam </dev/tty || true
+			sudo rm -f /usr/local/bin/steam.valveoff.bak </dev/tty || true
+		fi
+	elif [ "$(id -u)" -eq 0 ]; then
+		rm -f /usr/local/bin/steam
+	elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null 2>&1; then
+		pkexec rm -f /usr/local/bin/steam || true
+	elif [ -r /dev/tty ]; then
+		sudo rm -f /usr/local/bin/steam </dev/tty || true
+	fi
+	info "Removed Bazzite Game Mode wrapper."
+fi
 rm -rf "$PREFIX"
 rm -f "$HOME/.local/share/icons/hicolor/256x256/apps/valveoff-updater.png"
 rm -f "$HOME/.local/share/icons/hicolor/48x48/apps/valveoff-updater.png"

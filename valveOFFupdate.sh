@@ -170,8 +170,17 @@ stop_steam() {
 }
 
 steam_bin() {
-	if [ -x "$PREFIX/steam-launch" ]; then
-		echo "$PREFIX/steam-launch"
+	local launch=""
+	# Never exec `steam` or /usr/local/bin/steam here. On Bazzite that path is
+	# the Game Mode wrapper and would recurse back into this guard.
+	if [ -r "$PREFIX/steam-launch" ]; then
+		launch="$(tr -d '\n' < "$PREFIX/steam-launch")"
+		case "$launch" in
+			""|*valveoff-steam-guard*|/usr/local/bin/steam|steam) launch="" ;;
+		esac
+	fi
+	if [ -n "$launch" ]; then
+		echo "$launch"
 		return 0
 	fi
 	if [ -x /usr/bin/bazzite-steam ]; then
@@ -180,8 +189,6 @@ steam_bin() {
 	fi
 	if [ -x /usr/bin/steam ]; then
 		echo /usr/bin/steam
-	elif command -v steam >/dev/null 2>&1; then
-		command -v steam
 	elif command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then
 		echo "flatpak run com.valvesoftware.Steam"
 	else
@@ -519,6 +526,91 @@ install_valveoff() {
 	info "Installing ValveOFF from $VALVEOFF_BOOTSTRAP_URL"
 	curl -fsSL "$VALVEOFF_BOOTSTRAP_URL" | bash
 	printf '%s\n' "$VALVEOFF_UPDATE_REV" > "$STAMP"
+	bazzite_gamemode_install
+}
+
+# Same Game Mode unlock as the ValveOFF button "INSTALL GAMEMODE UNLOCK (bazzite)".
+# Bazzite has no steam-jupiter. /usr/local/bin is writable and sits ahead of
+# /usr/bin, so Game Mode `steam` launches go through this wrapper.
+BAZZITE_STEAM_WRAPPER="/usr/local/bin/steam"
+BAZZITE_STEAM_BAK="/usr/local/bin/steam.valveoff.bak"
+BAZZITE_MARKER="# >>> valveoff-bazzite-wrapper >>>"
+
+bazzite_host() {
+	case "$(host_kind)" in
+		bazzite|bazzite-deck) return 0 ;;
+	esac
+	return 1
+}
+
+run_root() {
+	if [ "$(id -u)" -eq 0 ]; then
+		"$@"
+		return
+	fi
+	# curl | bash leaves stdin as the script, so sudo needs the terminal.
+	if have_display && command -v pkexec >/dev/null 2>&1; then
+		if pkexec "$@"; then
+			return 0
+		fi
+	fi
+	if [ -r /dev/tty ]; then
+		sudo "$@" </dev/tty
+	else
+		sudo "$@"
+	fi
+}
+
+bazzite_gamemode_install() {
+	local tmp
+	bazzite_host || return 0
+	if [ ! -x /usr/bin/steam ]; then
+		info "Bazzite Game Mode wrapper skipped. /usr/bin/steam was not found."
+		return 0
+	fi
+	if [ -f "$BAZZITE_STEAM_WRAPPER" ] \
+		&& grep -q "$BAZZITE_MARKER" "$BAZZITE_STEAM_WRAPPER" 2>/dev/null \
+		&& grep -q 'valveoff-steam-guard' "$BAZZITE_STEAM_WRAPPER" 2>/dev/null; then
+		info "Bazzite Game Mode wrapper already in place at $BAZZITE_STEAM_WRAPPER"
+		return 0
+	fi
+	info "Installing Bazzite Game Mode unlock at $BAZZITE_STEAM_WRAPPER"
+	tmp="$(mktemp)"
+	cat > "$tmp" << EOF
+#!/usr/bin/env bash
+$BAZZITE_MARKER
+# ValveOFF Updater Game Mode wrapper for Bazzite.
+# Same role as ValveOFF INSTALL GAMEMODE UNLOCK (bazzite):
+# /usr/local/bin/steam is ahead of /usr/bin, so Game Mode loads this shim.
+# The guard checks the public pin and loads hammersteam.so only on a match.
+GUARD="\$HOME/.local/share/ValveOFF-Updater/bin/valveoff-steam-guard"
+if [ -x "\$GUARD" ]; then
+	exec "\$GUARD" "\$@"
+fi
+exec /usr/bin/steam "\$@"
+# <<< valveoff-bazzite-wrapper <<<
+EOF
+	chmod 0755 "$tmp"
+	if [ -f "$BAZZITE_STEAM_WRAPPER" ] && ! grep -q "$BAZZITE_MARKER" "$BAZZITE_STEAM_WRAPPER" 2>/dev/null; then
+		run_root cp -a "$BAZZITE_STEAM_WRAPPER" "$BAZZITE_STEAM_BAK"
+	fi
+	run_root mkdir -p /usr/local/bin
+	run_root install -m 0755 "$tmp" "$BAZZITE_STEAM_WRAPPER"
+	rm -f "$tmp"
+	info "Bazzite Game Mode wrapper installed: $BAZZITE_STEAM_WRAPPER"
+}
+
+bazzite_gamemode_uninstall() {
+	bazzite_host || return 0
+	if [ -f "$BAZZITE_STEAM_WRAPPER" ] && grep -q "$BAZZITE_MARKER" "$BAZZITE_STEAM_WRAPPER" 2>/dev/null; then
+		if [ -f "$BAZZITE_STEAM_BAK" ]; then
+			run_root install -m 0755 "$BAZZITE_STEAM_BAK" "$BAZZITE_STEAM_WRAPPER"
+			run_root rm -f "$BAZZITE_STEAM_BAK"
+		else
+			run_root rm -f "$BAZZITE_STEAM_WRAPPER"
+		fi
+		info "Removed Bazzite Game Mode wrapper."
+	fi
 }
 
 payload_needs_update() {
@@ -870,6 +962,7 @@ PY
 	info "Installed thin ValveOFF client to $PREFIX"
 	info "Host: $(host_kind)"
 	info "Pin and updates come from $VALVEOFF_PUBLIC_URL"
+	bazzite_gamemode_install
 }
 
 uninstall_client() {
@@ -890,6 +983,7 @@ uninstall_client() {
 	rm -f "$HOME/.config/systemd/user/valveoff-watch.service"
 	rm -f "$HOME/.config/autostart/valveoff-watch.desktop"
 	rm -f "$HOME/.local/share/applications/valveoff-updater.desktop"
+	bazzite_gamemode_uninstall
 	rm -rf "$PREFIX"
 	info "ValveOFF Updater client removed. ValveOFF files and steam.cfg were left in place."
 }
