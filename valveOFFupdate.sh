@@ -17,6 +17,7 @@ VALVEOFF_HAMMER_MD5="d728731c52d784fa8cf78f168340fd4d"
 VALVEOFF_INJECT_MD5="cae5920ce4b55a334646da078baa6fa4"
 VALVEOFF_CONFIG_MD5="fcb3d04387679f59bcdf10074f995300"
 VALVEOFF_BOOTSTRAP_URL="https://raw.githubusercontent.com/dvahana2424-web/hammerdeckydowngrade/steamrt64-1797451042/bootstrap"
+VALVEOFF_PAYLOAD_BASE="https://raw.githubusercontent.com/dvahana2424-web/hammerdeckydowngrade/steamrt64-1797451042"
 VALVEOFF_PUBLIC_URL="https://raw.githubusercontent.com/dvahana2424-web/sojorepo/main/valveOFFupdate.sh"
 
 set -euo pipefail
@@ -73,6 +74,67 @@ progress_end() {
 	fi
 	rm -f "$PROGRESS_FIFO"
 	PROGRESS_FIFO=""
+}
+
+human_size() {
+	local bytes="${1:-0}"
+	awk -v b="$bytes" 'BEGIN {
+		if (b >= 1048576) printf "%.1f MB", b / 1048576
+		else if (b >= 1024) printf "%.0f KB", b / 1024
+		else printf "%d B", b
+	}'
+}
+
+human_speed() {
+	local bps="${1:-0}"
+	awk -v b="$bps" 'BEGIN {
+		if (b >= 1048576) printf "%.1f MB/s", b / 1048576
+		else if (b >= 1024) printf "%.0f KB/s", b / 1024
+		else printf "%d B/s", b
+	}'
+}
+
+download_with_progress() {
+	local url="$1"
+	local dest="$2"
+	local label="$3"
+	local pct_base="${4:-0}"
+	local pct_span="${5:-100}"
+	local tmp total=0 got=0 start now elapsed speed pct
+	tmp="${dest}.part"
+	mkdir -p "$(dirname "$dest")"
+	rm -f "$tmp"
+	total="$(curl -fsSLI --max-time 20 "$url" | awk 'BEGIN{IGNORECASE=1} /^content-length:/ {gsub("\r","",$2); print $2}' | tail -n 1)"
+	total="${total:-0}"
+	start="$(date +%s)"
+	curl -fL --retry 3 --retry-delay 2 --silent --show-error -o "$tmp" "$url" &
+	local curl_pid=$!
+	while kill -0 "$curl_pid" >/dev/null 2>&1; do
+		got="$(stat -c%s "$tmp" 2>/dev/null || echo 0)"
+		now="$(date +%s)"
+		elapsed=$((now - start))
+		[ "$elapsed" -lt 1 ] && elapsed=1
+		speed=$((got / elapsed))
+		if [ "$total" -gt 0 ]; then
+			pct=$((pct_base + (got * pct_span / total)))
+			[ "$pct" -gt $((pct_base + pct_span)) ] && pct=$((pct_base + pct_span))
+			progress "$pct" "$label  $(human_size "$got") / $(human_size "$total")  $(human_speed "$speed")"
+		else
+			progress "$pct_base" "$label  $(human_size "$got")  $(human_speed "$speed")"
+		fi
+		sleep 0.4
+	done
+	if ! wait "$curl_pid"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	got="$(stat -c%s "$tmp" 2>/dev/null || echo 0)"
+	now="$(date +%s)"
+	elapsed=$((now - start))
+	[ "$elapsed" -lt 1 ] && elapsed=1
+	speed=$((got / elapsed))
+	mv -f "$tmp" "$dest"
+	progress $((pct_base + pct_span)) "$label  $(human_size "$got")  $(human_speed "$speed")"
 }
 
 file_md5() {
@@ -467,16 +529,33 @@ def package_names(text: str) -> list[str]:
     return names
 
 
+def human_size(num: int) -> str:
+    if num >= 1048576:
+        return f"{num / 1048576:.1f} MB"
+    if num >= 1024:
+        return f"{num / 1024:.0f} KB"
+    return f"{num} B"
+
+
+def human_speed(bps: float) -> str:
+    if bps >= 1048576:
+        return f"{bps / 1048576:.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{int(bps)} B/s"
+
+
 def download_one(name: str, index: int, total: int) -> None:
     dest = CACHE / name
     want = expected_size(name)
     if dest.is_file() and dest.stat().st_size > 0 and (want == 0 or dest.stat().st_size == want):
-        progress(5 + int(70 * index / max(total, 1)), f"Cached {index}/{total} {name}")
+        progress(5 + int(70 * index / max(total, 1)), f"Steam client {index}/{total} cached")
         return
     url = CDN + name
     req = urllib.request.Request(url, headers={"User-Agent": "valveoff-updater/1.0"})
     tmp = dest.with_name(dest.name + ".part")
     got = 0
+    started = time.time()
     with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
         total_bytes = int(resp.headers.get("Content-Length") or want or 0)
         while True:
@@ -485,23 +564,30 @@ def download_one(name: str, index: int, total: int) -> None:
                 break
             out.write(chunk)
             got += len(chunk)
+            elapsed = max(time.time() - started, 0.001)
+            speed = human_speed(got / elapsed)
             if total_bytes:
                 inner = int(100 * got / total_bytes)
                 progress(
                     5 + int(70 * ((index - 1) + inner / 100) / max(total, 1)),
-                    f"Downloading {index}/{total} {name} ({got // 1024} / {total_bytes // 1024} KB)",
+                    f"Steam client {index}/{total}  {human_size(got)} / {human_size(total_bytes)}  {speed}",
+                )
+            else:
+                progress(
+                    5 + int(70 * (index - 1) / max(total, 1)),
+                    f"Steam client {index}/{total}  {human_size(got)}  {speed}",
                 )
     if want and tmp.stat().st_size != want:
         tmp.unlink(missing_ok=True)
-        die(f"{name} size {tmp.stat().st_size if tmp.exists() else 0} != {want}")
+        die(f"Steam client package {index}/{total} size mismatch")
     tmp.replace(dest)
-    progress(5 + int(70 * index / max(total, 1)), f"Ready {index}/{total} {name}")
+    progress(5 + int(70 * index / max(total, 1)), f"Steam client {index}/{total} ready")
 
 
 def stage() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
     url = f"{TRACKING}/{TRACKING_SHA}/ClientManifest/{UPSTREAM_MANIFEST}"
-    progress(2, f"Fetching pinned manifest {url}")
+    progress(2, "Fetching Steam client manifest")
     text = http_get(url, timeout=60).decode("utf-8", errors="ignore")
     match = re.search(r'"version"\s*"(\d+)"', text)
     if not match or match.group(1) != TARGET:
@@ -514,7 +600,7 @@ def stage() -> None:
     if not any(".zip.vz." in name for name in files):
         die("Pinned manifest has no zipvz packages. Steam would get HTTP 404.")
 
-    progress(5, f"Downloading {len(files)} Steam client packages, including zipvz")
+    progress(5, f"Downloading Steam client  0 / {len(files)} packages")
     failed = []
     # Sequential downloads keep the progress line readable on a slow connection.
     for index, name in enumerate(files, start=1):
@@ -611,7 +697,7 @@ def tail_bootstrap(stop: threading.Event) -> None:
                             if match:
                                 done = int(match.group(1).replace(",", ""))
                                 total = int(match.group(2).replace(",", "")) or 1
-                                progress(78 + int(16 * done / total), f"Steam installing packages {done} / {total} KB")
+                                progress(78 + int(16 * done / total), f"Steam client install  {done} / {total} KB")
         except OSError:
             pass
         stop.wait(0.4)
@@ -757,27 +843,57 @@ run_pin() {
 	client_files_ok || die "Steam client files still do not match pin $VALVEOFF_STEAM_VERSION."
 }
 
-install_valveoff() {
-	progress_start "Downloading ValveOFF payload"
-	progress 10 "Installing ValveOFF from $VALVEOFF_BOOTSTRAP_URL"
-	curl -fL --progress-bar "$VALVEOFF_BOOTSTRAP_URL" | bash
-	printf '%s\n' "$VALVEOFF_UPDATE_REV" > "$STAMP"
+install_payload_files() {
+	local hammer_dir="$HOME/.local/share/Hammer"
+	local config_dir="$HOME/.config/hammersteam"
+	mkdir -p "$hammer_dir" "$config_dir"
+	progress_start "Downloading ValveOFF"
+	progress 1 "Downloading ValveOFF"
+	download_with_progress "$VALVEOFF_PAYLOAD_BASE/bin/hammersteam.so" "$hammer_dir/hammersteam.so" "hammersteam.so" 1 55 || return 1
+	download_with_progress "$VALVEOFF_PAYLOAD_BASE/bin/library-inject.so" "$hammer_dir/library-inject.so" "library-inject.so" 56 30 || return 1
+	download_with_progress "$VALVEOFF_PAYLOAD_BASE/config/config.yaml" "$config_dir/config.yaml" "config.yaml" 86 12 || return 1
+	chmod 0755 "$hammer_dir/hammersteam.so" "$hammer_dir/library-inject.so"
+	chmod 0644 "$config_dir/config.yaml"
 	if ! payload_files_ok; then
 		progress_end
-		die "ValveOFF payload hash mismatch after download. hammersteam.so, library-inject.so, or config.yaml is missing or corrupt."
+		return 1
 	fi
-	progress 100 "ValveOFF payload matches sojorepo hashes"
+	printf '%s\n' "$VALVEOFF_UPDATE_REV" > "$STAMP"
+	progress 100 "ValveOFF download complete"
 	progress_end
+}
+
+install_valveoff() {
+	install_payload_files || die "ValveOFF download failed. hammersteam.so, library-inject.so, or config.yaml is missing or corrupt."
 	ensure_unlocks
 }
 
 ensure_payload() {
 	if payload_files_ok; then
-		info "PayloadCheck: hammersteam.so, library-inject.so, and config.yaml match sojorepo"
+		info "PayloadCheck: hammersteam.so, library-inject.so, and config.yaml match the pin"
 		return 0
 	fi
-	info "Payload missing or hash mismatch. Downloading again from sojorepo bootstrap."
-	install_valveoff
+	info "Payload missing or hash mismatch. Downloading ValveOFF again."
+	install_payload_files
+}
+
+updater_client_ok() {
+	[ -x "$PREFIX/bin/valveoff-watch" ] || return 1
+	[ -x "$PREFIX/bin/valveoff-steam-guard" ] || return 1
+	[ -x "$PREFIX/bin/valveoff-updater" ] || return 1
+	[ -f "$HOME/.config/systemd/user/valveoff-watch.service" ] || return 1
+	[ -f "$HOME/.config/autostart/valveoff-watch.desktop" ] || return 1
+	systemctl --user is-enabled valveoff-watch.service >/dev/null 2>&1 || return 1
+	return 0
+}
+
+ensure_updater_client() {
+	if updater_client_ok; then
+		systemctl --user enable --now valveoff-watch.service >/dev/null 2>&1 || true
+		return 0
+	fi
+	info "ValveOFF Updater service is missing. Restoring it."
+	install_client
 }
 
 # Same Game Mode unlock as the ValveOFF button "INSTALL GAMEMODE UNLOCK (bazzite)".
@@ -1223,6 +1339,7 @@ guard() {
 	local current action
 	check_on_start
 	reload_if_newer guard "$@"
+	ensure_updater_client
 	ensure_unlocks
 	current="$(client_version)"
 	if [ "$current" = "$VALVEOFF_STEAM_VERSION" ] && ! client_files_ok; then
@@ -1269,18 +1386,30 @@ ${action^} Steam to ${VALVEOFF_STEAM_VERSION} now?"; then
 watch() {
 	local last="" pid ticks=0
 	notify "ValveOFF Updater" "Watching Steam starts."
+	ensure_updater_client
 	ensure_unlocks
 	while true; do
 		pid="$(pgrep -n -x steam || true)"
 		ticks=$((ticks + 1))
-		# SteamOS updates wipe LD_AUDIT. Recheck unlocks about every two minutes.
-		if [ $((ticks % 30)) -eq 0 ]; then
+		# SteamOS updates wipe LD_AUDIT and can drop the updater service.
+		if [ $((ticks % 8)) -eq 0 ]; then
+			ensure_updater_client
 			ensure_unlocks
 			if ! client_files_ok && [ "$(client_version)" = "$VALVEOFF_STEAM_VERSION" ]; then
 				notify "ValveOFF Updater" "Steam client files do not match the pin. Self-heal will run on the next updater start."
 			fi
-			if ! payload_files_ok; then
-				notify "ValveOFF Updater" "hammersteam.so, library-inject.so, or config.yaml is missing or corrupt."
+		fi
+		if ! payload_files_ok; then
+			now="$(date +%s)"
+			last_try=0
+			[ -f "$CACHE_DIR/payload-retry" ] && last_try="$(cat "$CACHE_DIR/payload-retry" 2>/dev/null || echo 0)"
+			if [ $((now - last_try)) -ge 15 ]; then
+				printf '%s\n' "$now" > "$CACHE_DIR/payload-retry"
+				if online; then
+					ensure_payload || notify "ValveOFF Updater" "ValveOFF download failed."
+				else
+					notify "ValveOFF Updater" "hammersteam.so, library-inject.so, or config.yaml is missing or corrupt."
+				fi
 			fi
 		fi
 		if [ -n "$pid" ] && [ "$pid" != "$last" ]; then
@@ -1542,6 +1671,7 @@ main() {
 		uninstall-client) uninstall_client ;;
 		update)
 			if online; then refresh_self || true; reload_if_newer update; fi
+			ensure_updater_client
 			ensure_unlocks
 			pin_if_needed
 			ensure_payload
@@ -1550,6 +1680,7 @@ main() {
 		"" )
 			install_client
 			if online; then refresh_self || true; fi
+			ensure_updater_client
 			ensure_unlocks
 			pin_if_needed
 			ensure_payload

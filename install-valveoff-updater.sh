@@ -76,7 +76,7 @@ chmod +x "$CACHE_SH"
 bash "$CACHE_SH" install-client
 info "ValveOFF Updater client and watch service installed."
 info "Checking the Steam pin, client files, and downloading hammersteam.so, library-inject.so, and config.yaml."
-info "Download and Steam install progress is printed below."
+info "Download progress, size, and speed are printed below."
 bash "$CACHE_SH" update
 info "Steam start checks read the pin from $PUBLIC_URL"
 info "Uninstall with: bash uninstall-valveoff-updater.sh"
