@@ -7,7 +7,7 @@
 #
 # Change the values below when the working Steam client or ValveOFF payload changes.
 # The installed updater client does not need to be rebuilt for that.
-VALVEOFF_UPDATE_REV="2026.12.23.11"
+VALVEOFF_UPDATE_REV="2026.12.23.12"
 VALVEOFF_STEAM_BRANCH="Stable Client"
 VALVEOFF_STEAM_VERSION="1797911173"
 VALVEOFF_STEAMTRACKING_SHA="c1eecd6ea9df93b31679f641b3e1eab416e8cd8d"
@@ -171,13 +171,36 @@ steamrt64_launcher_ok() {
 	grep -q 'Starting SteamRT3 Steam' "$root/steam.sh" 2>/dev/null
 }
 
+steam_pid_state() {
+	local pid="$1"
+	awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true
+}
+
+# Prefer a live ubuntu12 client if one exists. Otherwise use a live steamrt64
+# process. Ignore zombies and processes whose exe cannot be read yet. The
+# newest steam pid is often a dying bootstrap or shutdown helper, and treating
+# that transient as a pin mismatch made the watcher close Steam after Library.
 running_steam_exe() {
-	local pid exe
-	pid="$(pgrep -n -x steam || true)"
-	[ -n "$pid" ] || return 1
-	exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
-	[ -n "$exe" ] || return 1
-	printf '%s\n' "$exe"
+	local pid exe steamrt="" ubuntu="" state
+	for pid in $(pgrep -x steam || true); do
+		state="$(steam_pid_state "$pid")"
+		[ "$state" = "Z" ] && continue
+		exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+		[ -n "$exe" ] || continue
+		case "$exe" in
+			*/ubuntu12_32/steam) ubuntu="$exe" ;;
+			*/steamrt64/steam) steamrt="$exe" ;;
+		esac
+	done
+	if [ -n "$ubuntu" ]; then
+		printf '%s\n' "$ubuntu"
+		return 0
+	fi
+	if [ -n "$steamrt" ]; then
+		printf '%s\n' "$steamrt"
+		return 0
+	fi
+	return 1
 }
 
 running_steam_version() {
@@ -219,13 +242,14 @@ client_files_ok() {
 	steam_bin="$root/steamrt64/steam"
 	[ "$(file_md5 "$steamclient" || true)" = "$VALVEOFF_STEAMCLIENT_MD5" ] || return 1
 	[ "$(file_md5 "$steam_bin" || true)" = "$VALVEOFF_STEAM_BIN_MD5" ] || return 1
-	if steam_running; then
-		exe="$(running_steam_exe || true)"
-		case "$exe" in
-			*/steamrt64/steam) ;;
-			*) return 1 ;;
-		esac
-	fi
+	exe="$(running_steam_exe || true)"
+	case "$exe" in
+		*/ubuntu12_32/steam) return 1 ;;
+		*/steamrt64/steam) return 0 ;;
+	esac
+	# steamwebhelper can stay up after the main steam process exits, and a
+	# starting steam pid can be unreadable for a moment. Hashes already match,
+	# so do not treat that transient as a pin mismatch.
 	return 0
 }
 
@@ -1074,7 +1098,11 @@ def apply() -> None:
             server.server_close()
 
         deadline = time.time() + 60
-        while time.time() < deadline and not client_files_ok():
+        got = ""
+        while time.time() < deadline:
+            got = read_version()
+            if got == TARGET and client_files_ok():
+                break
             time.sleep(1)
 
         got = read_version()
@@ -1349,6 +1377,15 @@ schedule_ui_heal_check() {
 auto_pin_client() {
 	local current
 	restore_steamrt64_launcher || true
+	current="$(client_version)"
+	if client_matches_pin; then
+		info "Steam client already matches pin $VALVEOFF_STEAM_VERSION."
+		ensure_steam_cfg
+		return 0
+	fi
+	# Steam start, shutdown, and pin apply can hide the live exe for a moment.
+	# Recheck before closing a client that is already on the pin.
+	sleep 2
 	current="$(client_version)"
 	if client_matches_pin; then
 		info "Steam client already matches pin $VALVEOFF_STEAM_VERSION."
@@ -1771,6 +1808,10 @@ check_hammer_load() {
 		sleep 1
 		waited=$((waited + 1))
 	done
+	if ! steam_running; then
+		show_load_error "Steam exited before the hammersteam.so load check finished."
+		return 1
+	fi
 	show_load_error "hammersteam.so did not load. Desktop Mode unlock or the Steam pin may be broken."
 	return 1
 }
